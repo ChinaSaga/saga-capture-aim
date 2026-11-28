@@ -29,6 +29,8 @@ std::string ansiToUtf8(const std::string&) { std::abort(); }
 void optThread() { std::abort(); }
 bool sagaSetCapture(const char*, int, int, const char*, int, int, std::string&) { std::abort(); }
 void inferPause(bool) { std::abort(); }
+bool captureIsRunning() { return false; }
+int captureSetRegion(int, int) { std::abort(); }
 void uiSetShowImg(bool) { std::abort(); }
 long long nowMs() { return fakeNow; }
 void sleepMs(int) { if (afterTick) afterTick(); else g.running = false; }

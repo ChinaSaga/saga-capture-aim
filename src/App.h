@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -69,10 +70,11 @@ struct AppState
     std::atomic<std::uint64_t> inferenceEpoch{1};
     std::atomic<std::uint64_t> triggerEpoch{0};
     std::atomic<long long> resultFrameTime{0};
+    int boostMovesRemaining = 0; // Nonzero trajectories left at 3x for this target, under g_moveLock.
     std::uint64_t moveEpoch = 0; // Protected by g_moveLock.
     long long moveFrameTime = 0; // Protected by g_moveLock.
     std::atomic<std::uint64_t> moveProfileToken{0};
-    std::atomic<std::uint64_t> moveDispatchSequence{0}; // Completed consumer batches, not a calibrated camera displacement.
+    std::atomic<std::uint64_t> moveDispatchSequence{0}; // Completed tracking batches for speed compensation.
     std::int64_t moveDispatchedX=0, moveDispatchedY=0; // Command totals, protected by g_moveLock.
     // ---- 运行控制 ----
     std::atomic<bool> running{ false };        // 全_死循环
@@ -103,12 +105,21 @@ struct AppState
     int   lockRange = 256;                     // 整数_锁定范围
     int   centerRange = 50;                    // 仅优先锁定类别的中心点停移范围 (内部 /100.0)
     mutable std::mutex modelMutex;
+    std::condition_variable engineChanged;
     std::string modelName = "三角洲行动";      // 文本_模型名称，读写须持 modelMutex
     std::string selectedModelName() const {
         std::lock_guard<std::mutex> guard(modelMutex);
         return modelName;
     }
     std::atomic<int> engine{1};                 // 1=NCNN 2=ONNX 3=TensorRT
+    void stopWorkers() {
+        {
+            std::lock_guard lock(modelMutex);
+            running = false;
+        }
+        engineChanged.notify_all();
+        settings.stopWaiters();
+    }
     std::atomic<model_status::State> modelStatus{model_status::State::Idle};
 
     // ---- 锁定类别与位置 ----
@@ -152,7 +163,7 @@ struct AppState
     bool delayStarted = false;                 // 集_延时启动
     bool aimStarted   = false;                 // 集_自瞄开始
 
-    std::atomic<bool> captureRunning{ false }; // 集_死循环（采集线程是否已启动）
+    std::atomic<bool> captureRunning{ false }; // 本地采集图是否成功运行
 };
 
 extern AppState g;
@@ -163,7 +174,6 @@ extern CONDITION_VARIABLE g_publishedFrameReady;
 extern std::vector<unsigned char> g_frame;
 extern long long g_frameSeq;                  // 全_图片序号
 extern std::atomic<long long> g_lastFrameTime;             // 全_图片上一次接收时间
-extern std::atomic<long long> g_nowMs;                     // 全_现在时间
 
 extern CRITICAL_SECTION g_drawLock;           // L_画框线程许可区
 extern CRITICAL_SECTION g_moveLock;           // L_移动线程许可区

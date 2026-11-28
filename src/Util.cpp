@@ -18,7 +18,6 @@ CONDITION_VARIABLE g_publishedFrameReady = CONDITION_VARIABLE_INIT;
 std::vector<unsigned char> g_frame;
 long long g_frameSeq = 0;
 std::atomic<long long> g_lastFrameTime{0};
-std::atomic<long long> g_nowMs{0};
 
 CRITICAL_SECTION g_drawLock;
 CRITICAL_SECTION g_moveLock;

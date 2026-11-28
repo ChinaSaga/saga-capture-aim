@@ -44,6 +44,7 @@ struct Params
     double sameBodyGap      = 0.30;  // 同一个人：小框底最多高于大框顶 大框高×0.3
     double matchIou         = 0.20;  // 跨帧认框：IoU ≥ 0.2
     double matchDistK       = 0.60;  // 跨帧认框：中心距 ≤ max(24px, 0.6 × 框宽)
+    double moveX = 0, moveY = 0;     // Mouse counts consumed between consecutive target observations.
 };
 
 // 跨帧锁定记忆（每个推理线程一份，调用方自己保存）
@@ -58,7 +59,7 @@ struct Result
 {
     int  index = -1;    // 选中的候选框下标；-1 = 这一帧不移动
     bool held  = false; // true = 正在「失锁确认」里按住不动
-    bool sameTarget = false; // Matched the previous person, without stealing.
+    bool sameTarget = false; // Consecutive observations of the same person (suitable for velocity).
     int anchor = -1;    // Largest current part: stable motion reference for head/body switching.
 };
 
@@ -105,6 +106,30 @@ inline bool sameBoxAcrossFrames(const Box& a, const Box& b, const Params& p)
     const double limit = (std::max)(24.0, p.matchDistK * (std::max)(a.w, b.w));
     const double dx = ax - bx, dy = ay - by;
     return (dx * dx + dy * dy) <= limit * limit;
+}
+
+inline bool substitutePart(const Box& a, const Box& b, const Params& p)
+{
+    return a.lockType != b.lockType && a.lockType >= 1 && a.lockType <= 3 &&
+        b.lockType >= 1 && b.lockType <= 3 && sameBody(a, b, p);
+}
+
+inline bool matchesAfterMove(const Box& current, const Memory& memory, const Params& p, double inverseLength2)
+{
+    for (int m = 0; m < memory.count; ++m) {
+        Box old = memory.part[m];
+        const double deltaX = (old.x + old.w * .5) - (current.x + current.w * .5);
+        const double deltaY = (old.y + old.h * .5) - (current.y + current.h * .5);
+        const double travel = (deltaX * p.moveX + deltaY * p.moveY) * inverseLength2;
+        if (travel <= 0) continue;
+        // Allow up to twice the expected travel for an overshoot, with the
+        // ordinary matching tolerance across the ray.
+        const double shift = (std::min)(travel, 2.0);
+        old.x -= shift * p.moveX;
+        old.y -= shift * p.moveY;
+        if (sameBoxAcrossFrames(current, old, p) || substitutePart(current, old, p)) return true;
+    }
+    return false;
 }
 
 // 选靶：返回这一帧该锁哪个框（-1 = 不移动），并维护跨帧记忆
@@ -243,9 +268,7 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
                 for (int m = 0; m < mem.count; ++m) {
                     const auto& old = mem.part[m];
                     const bool sharedPart = sameBoxAcrossFrames(box[i], old, p);
-                    const bool substitute = box[i].lockType >= 1 && box[i].lockType <= 3 &&
-                        old.lockType >= 1 && old.lockType <= 3 && box[i].lockType != old.lockType &&
-                        sameBody(box[i], old, p);
+                    const bool substitute = substitutePart(box[i], old, p);
                     if (!sharedPart && !substitute) continue;
                     const double dx = box[i].x + box[i].w * .5 - old.x - old.w * .5;
                     const double dy = box[i].y + box[i].h * .5 - old.y - old.h * .5;
@@ -254,6 +277,21 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
                     if (score < matchScore) { matchScore = score; locked = k; }
                 }
             }
+        }
+    }
+    if (locked < 0 && mem.count && (p.moveX || p.moveY))
+    {
+        // A completed trajectory can shift the scene farther than the ordinary
+        // box tolerance. Apply this directional match only for a unique cluster.
+        const double inverseLength2 = 1.0 / (p.moveX * p.moveX + p.moveY * p.moveY);
+        for (int k = 0; k < peopleCount; ++k) {
+            const auto& target = box[clusterBest[k]];
+            if (target.distance >= p.lockRange && !(p.moveInBox && target.normRatio <= 1.0)) continue;
+            int part = firstMember[k];
+            while (part >= 0 && !matchesAfterMove(box[part], mem, p, inverseLength2)) part = nextMember[part];
+            if (part < 0) continue;
+            if (locked >= 0) { locked = -1; break; }
+            locked = k;
         }
     }
     if (locked >= 0 && box[clusterBest[locked]].distance >= (double)p.lockRange &&

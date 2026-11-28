@@ -143,6 +143,9 @@ void configSyncAll(bool save)
     auto settings = g.settings.snapshot();
     g_outBuf.clear();
     g_webConfig.clear();
+    // Crosshair confidence is fixed at .36 in the inference path. Drop legacy
+    // values on startup/preset import, and do not expose a writable web key.
+    g_hash.erase("准星精度");
 
     bufInt("本地端口", g.localPort);
     // Removed movement modes: old PID configurations now use their coefficient.
@@ -183,6 +186,7 @@ void configSyncAll(bool save)
     g.camp = campTmp;
     bufInt("中心点范围", g.centerRange);
 
+    bool engineChanged;
     {
         std::lock_guard<std::mutex> modelGuard(g.modelMutex);
         const auto previousModel = g.modelName;
@@ -190,13 +194,15 @@ void configSyncAll(bool save)
         bufStr("模型名称", g.modelName);
         // Publish the selected engine together with its model name.
         g.engine = engineTmp >= 1 && engineTmp <= 3 ? engineTmp : 1;
-        if (previousModel != g.modelName || previousEngine != g.engine) {
+        engineChanged = previousEngine != g.engine;
+        if (previousModel != g.modelName || engineChanged) {
             ++g.inferenceEpoch;
             g.modelStatus = model_status::State::Idle;
             g.triggerFire = false;
             g.adaptiveCapture = model_files::isGroup(g.modelDirectory(), file_paths::wide(g.modelName));
         }
     }
+    if (engineChanged) g.engineChanged.notify_all();
     bufStr("框内移动", g.moveInBox);
     bufBool("线程移动", settings.threadMove);
     bufBool("自瞄连续按下", settings.aimContinuous);
@@ -213,7 +219,6 @@ void configSyncAll(bool save)
 
     bufInt("移动延时", settings.moveDelay);
     bufFlt("置信度", settings.conf);
-    bufFlt("准星精度", settings.crossConf);
     bufFlt("交并比", settings.nms);
     bufFlt("扳机范围", settings.triggerRange);
 
@@ -350,6 +355,7 @@ static std::string buildJsonBody(const std::string& extraKey = "",
                                  const std::string& extraVal = "")
 {
     std::string j = "{";
+    j.reserve(384 + extraVal.size());
     j += "\"推理帧率\":\"" + std::to_string(g.inferFps.load()) + "\",";
     // Latency-derived capacity is separate from captured frames processed per second.
     const double inferMs = g.inferMsPrecise;
@@ -367,17 +373,17 @@ static std::string buildJsonBody(const std::string& extraKey = "",
     if (!extraKey.empty())
         j += "\"" + extraKey + "\":\"" + jsonEscape(extraVal) + "\",";
 
-    std::string hot;                       // 原版：热键1:真   热键2:假 ...
-    const std::string sep = "   ";
+    j += "\"热键文本\":\"";
     for (int i = 1; i <= 6; ++i)
     {
         bool st = false;
         makcuState(i, st);
-        hot += "热键" + std::to_string(i) + ":" + (st ? "真" : "假");
-        if (i != 6) hot += sep;
+        j += "热键";
+        j += static_cast<char>('0' + i);
+        j += st ? ":真" : ":假";
+        if (i != 6) j += "   ";
     }
-    j += "\"热键文本\":\"" + jsonEscape(hot) + "\"";
-    j += "}";
+    j += "\"}";
     return j;
 }
 
@@ -524,14 +530,17 @@ static void handleRequest(SOCKET c, const std::string& req)
         return;
     }
 
+    if (!isPost) {
+        sendResponse(c, 201, ansiToUtf8(buildJsonBody()));
+        return;
+    }
     std::string payload = utf8ToAnsi(body);
     auto parts = splitStr(payload, "|");
 
-    std::string json = buildJsonBody();
+    std::string json;
 
-    if (isPost && parts.size() == 2)
+    if (parts.size() == 2)
     {
-        std::lock_guard<std::recursive_mutex> lock(g_hashMutex);
         const std::string& cmd = trim(parts[0]);
         const std::string& arg = trim(parts[1]);
         if (((cmd == "保存配置" || cmd == "删除配置" || cmd == "导入配置" || cmd == "模型名称") &&
@@ -541,13 +550,12 @@ static void handleRequest(SOCKET c, const std::string& req)
             return;
         }
 
-        const auto cfgDir = file_paths::io(g.runDir / L"配置保存");
-
+        std::unique_lock<std::recursive_mutex> lock(g_hashMutex);
         if (cmd == "获取所有配置名")
         {
             std::string names;
             WIN32_FIND_DATAW fd;
-            const auto pat = cfgDir / L"*.*";
+            const auto pat = file_paths::io(g.runDir / L"配置保存" / L"*.*");
             HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
             if (hf != INVALID_HANDLE_VALUE)
             {
@@ -568,6 +576,7 @@ static void handleRequest(SOCKET c, const std::string& req)
         }
         else if (cmd == "保存配置")
         {
+            const auto cfgDir = file_paths::io(g.runDir / L"配置保存");
             CreateDirectoryW(cfgDir.c_str(), nullptr);
             if (!CopyFileW(g.cfgPath.c_str(), (cfgDir / file_paths::wide(arg + ".js")).c_str(), FALSE)) {
                 sendResponse(c, 500, "{\"error\":\"Cannot save configuration\"}");
@@ -578,7 +587,7 @@ static void handleRequest(SOCKET c, const std::string& req)
         }
         else if (cmd == "删除配置")
         {
-            if (!DeleteFileW((cfgDir / file_paths::wide(arg + ".js")).c_str())) {
+            if (!DeleteFileW(file_paths::io(g.runDir / L"配置保存" / file_paths::wide(arg + ".js")).c_str())) {
                 sendResponse(c, 500, "{\"error\":\"Cannot delete configuration\"}");
                 return;
             }
@@ -586,7 +595,7 @@ static void handleRequest(SOCKET c, const std::string& req)
         }
         else if (cmd == "导入配置")
         {
-            if (!CopyFileW((cfgDir / file_paths::wide(arg + ".js")).c_str(), g.cfgPath.c_str(), FALSE)) {
+            if (!CopyFileW(file_paths::io(g.runDir / L"配置保存" / file_paths::wide(arg + ".js")).c_str(), g.cfgPath.c_str(), FALSE)) {
                 sendResponse(c, 400, "{\"error\":\"Configuration not found\"}");
                 return;
             }
@@ -605,6 +614,10 @@ static void handleRequest(SOCKET c, const std::string& req)
                 sendResponse(c, 400, "{\"error\":\"Unknown configuration key\"}");
                 return;
             }
+            // Existing setting replies describe the state before the write.
+            lock.unlock();
+            json = buildJsonBody();
+            lock.lock();
             // Sliders and multiple browser tabs can resend an unchanged value.
             // Do not rebuild every setting or rewrite the file in that case.
             // Retry after a failed save even if the in-memory value is equal.
@@ -620,6 +633,7 @@ static void handleRequest(SOCKET c, const std::string& req)
         }
     }
 
+    if (json.empty()) json = buildJsonBody();
     sendResponse(c, 201, ansiToUtf8(json));
 }
 

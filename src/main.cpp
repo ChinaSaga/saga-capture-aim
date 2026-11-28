@@ -196,6 +196,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     uiThread();
     LOG("[13] 消息循环退出");
 
-    g.running = false;
+    g.stopWorkers();
     exitApplicationNow();
 }

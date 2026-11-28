@@ -8,6 +8,7 @@
 #include "ModelFiles.h"
 #include "AdaptiveCapture.h"
 #include "WideSearch.h"
+#include "ConfidenceCalibration.h"
 #include "EncodedImage.h"
 #include <opencv2/imgcodecs.hpp>
 
@@ -38,49 +39,55 @@ double normRatioRel(int px, int py, int x1, int y1, int x2, int y2)
 static RunTimer g_delayTimer;     // 集_延时时间
 static RunTimer g_durTimer;       // 集_持续时间
 
+namespace {
+
+void clearPendingMove() {
+    EnterCriticalSection(&g_moveLock);
+    g.moveDx = g.moveDy = 0;
+    LeaveCriticalSection(&g_moveLock);
+}
+
+bool trackingDelayed(const RuntimeSettings& settings) {
+    if (!settings.delayFreq) return false;
+    if (g.delayStarted) {
+        if (g_delayTimer.ms() < settings.delayFreq) return true;
+        g.delayStarted = false;
+        g.aimStarted = true;
+    }
+    if (g.aimStarted) {
+        g_durTimer.start();
+        g.aimStarted = false;
+        g.delayStarted = false;
+    } else if (g_durTimer.ms() >= settings.lockFreq) {
+        g.delayStarted = true;
+        g_delayTimer.start();
+    }
+    return false;
+}
+}
+
 void aimMoveOnce()
 {
     static std::mutex consumerMutex;
     std::unique_lock consumer(consumerMutex, std::try_to_lock);
     if (!consumer.owns_lock()) return;
-    const auto settings = g.settings.snapshot();
-    // ---- 锁定频率 / 延时频率 门控 ----
-    if (settings.delayFreq != 0)
-    {
-        if (g.delayStarted)
-        {
-            double dms = g_delayTimer.ms();
-            if (dms < (double)settings.delayFreq) return;    // 延时期间不移动
-            g.delayStarted = false;
-            g.aimStarted = true;
-        }
-
-        if (g.aimStarted)
-        {
-            g_durTimer.start();
-            g.aimStarted = false;
-            g.delayStarted = false;
-        }
-        else
-        {
-            double ams = g_durTimer.ms();
-            if (ams >= (double)settings.lockFreq && !g.delayStarted)
-            {
-                g.delayStarted = true;
-                g_delayTimer.start();
-            }
-        }
-    }
-
+    static RuntimeSettingsStore::Reader settingsReader(g.settings);
+    const auto& settings = settingsReader.get();
     // Consume before device I/O: a new frame published during the trajectory
     // belongs to the next call and must never be erased after this move.
     EnterCriticalSection(&g_moveLock);
+    if (trackingDelayed(settings)) {
+        LeaveCriticalSection(&g_moveLock);
+        return;
+    }
+    const auto now = nowMs();
     const bool valid = g.aimKeyDown && !g.inferPaused &&
         g.moveProfileToken == g.aimProfiles.token() && g.moveEpoch == g.inferenceEpoch &&
-        nowMs() - g_lastFrameTime < 125 && nowMs() - g.moveFrameTime < 125;
+        now - g_lastFrameTime < 125 && now - g.moveFrameTime < 125;
     const float fx = valid ? (float)g.moveDx : 0.f;
     const float fy = valid ? (float)g.moveDy : 0.f;
     g.moveDx = g.moveDy = 0;
+    if ((fx != 0 || fy != 0) && g.boostMovesRemaining > 0) --g.boostMovesRemaining;
     LeaveCriticalSection(&g_moveLock);
     if (fx == 0 && fy == 0) return;
 
@@ -106,10 +113,14 @@ void aimMoveOnce()
 void mouseMoveThread()
 {
     optThread();                 // S_优化_Thread
+    RuntimeSettingsStore::Reader settings(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
-        if (settings.threadMove) aimMoveOnce();
+        if (!settings.get().threadMove) {
+            if (!g.settings.waitUntilEnabled(&RuntimeSettings::threadMove)) return;
+            continue;
+        }
+        aimMoveOnce();
         sleepMs(1);
     }
 }
@@ -121,15 +132,15 @@ void triggerThread()
 {
     optThread();                 // S_优化_Thread
     long long lastShot = 0;
+    RuntimeSettingsStore::Reader settings(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
         if (g.triggerFire && g.triggerDown && !g.inferPaused &&
             g.triggerEpoch == g.inferenceEpoch && nowMs() - g_lastFrameTime < 125 &&
             nowMs() - g.resultFrameTime < 125)
         {
             long long t = nowMs();
-            if (t - lastShot > settings.shotInterval)
+            if (t - lastShot > settings.get().shotInterval)
             {
                 makcuDown(1);
                 sleepMs(randInt(88, 138));
@@ -149,7 +160,7 @@ void triggerThread()
 //  暂停期间推理线程空转，并且清掉画框与移动意图 —— 否则旧裁剪尺寸算出来的
 //  坐标会配着新的 全_图片宽高 用，中心和框都会错位。
 // ============================================================================
-static void clearInferenceResult()
+static void clearVisualResult()
 {
     EnterCriticalSection(&g_drawLock);
     g.canDraw = false;
@@ -157,10 +168,12 @@ static void clearInferenceResult()
     LeaveCriticalSection(&g_drawLock);
     g.nearestDist = 0;
     g.triggerFire = false;
-    EnterCriticalSection(&g_moveLock);
-    g.moveDx = 0;
-    g.moveDy = 0;
-    LeaveCriticalSection(&g_moveLock);
+}
+
+static void clearInferenceResult()
+{
+    clearVisualResult();
+    clearPendingMove();
 }
 void inferPause(bool paused)
 {
@@ -191,6 +204,8 @@ void aimThread(int engineWanted)
     // （两个推理线程共用同一个 aimThread，写成 static 会互相打架）
     aimlock::Memory lockMem;
     speed_compensation::Controller motion;
+    bool hasMovementTarget = false;
+    coefficient_move::Point previousTotals;
     std::uint64_t lastProfileToken = 0;
     std::uint64_t lastInferenceEpoch = 0;
 
@@ -251,15 +266,13 @@ void aimThread(int engineWanted)
             modelAttempted = false;
     };
     bool firstInference = true;
-    auto settings = g.settings.snapshot();
-    float accuracy = settings.conf;
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
+    float accuracy = settingsReader.get().conf;
     if (accuracy < 0.1f) accuracy = 0.1f;
     int   detectCount = 0;
     int   prevNearestRange = 0;        // 局_画框最近范围（上一帧距离）
-    // 以下三个跨迭代保持，对应原版子程序级的 局_最近距离x/y 与 局_最近矩阵
+    // 锁定点坐标跨帧保留，供画板和下一帧的范围比较使用。
     int   nearestX = 0, nearestY = 0;
-    SRect nearestRect;
-    bool  keepGoing = true;
 
     while (g.running.load())
     {
@@ -275,23 +288,24 @@ void aimThread(int engineWanted)
                 modelAttempted = false;
                 modelReady = false;
             }
-            sleepMs(5);
+            std::unique_lock selection(g.modelMutex);
+            g.engineChanged.wait(selection, [&] { return !g.running || g.engine == engineWanted; });
             continue;
         }
         if (g.inferPaused.load()) {  sleepMs(2); continue; }   // 切换识别范围中：等新画面
         const bool directCapture = g.captureRunning.load();
         long long inputFrameTime = 0;
         double observationTimeMs = 0;
-        settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         auto inferenceEpoch = g.inferenceEpoch.load();
         const bool fullScreenSearch = g.fullScreenSearch.load();
         if (lastInferenceEpoch != inferenceEpoch) {
             lockMem = {};
+            hasMovementTarget = false;
             motion.reset();
             requestedSize = searchSize;
             adaptiveRange.reset();
             prevNearestRange = nearestX = nearestY = 0;
-            nearestRect = {};
             detectCount = 0; runTimer.start();
             lastInferenceEpoch = inferenceEpoch;
         }
@@ -476,16 +490,27 @@ void aimThread(int engineWanted)
                 failModel("无法切换到 " + std::to_string(nextSize) + " 档模型：" + modelError()); continue;
             }
             std::lock_guard<std::mutex> selection(g.modelMutex);
-            if (g.modelName != req || g.engine != engineWanted || g.inferenceEpoch != inferenceEpoch) continue;
+            if (g.modelName != req || g.engine != engineWanted || g.inferPaused || g.inferenceEpoch != inferenceEpoch) continue;
             const int nextWidth = directCapture ? (nextWide ? captureSetRegion(wide_search::maxWidth, nextSize) :
                 (captureSetCrop(nextSize) ? nextSize : 0)) : remoteWidth;
             if (!nextWidth) { clearInferenceResult(); sleepMs(2); continue; }
             const double shiftX = (nextWidth - (activeWidth ? activeWidth : nextWidth)) * 0.5;
             const double shiftY = (nextSize - (activeSize ? activeSize : nextSize)) * 0.5;
             for (int i = 0; i < lockMem.count; ++i) { lockMem.part[i].x += shiftX; lockMem.part[i].y += shiftY; }
-            nearestRect.x += float(shiftX); nearestRect.y += float(shiftY);
-            clearInferenceResult();
+            const bool centeredResize = modelGroup && activeSize && nextSize != activeSize &&
+                directCapture == activeDirect;
+            if (directCapture != activeDirect) hasMovementTarget = false;
+            clearVisualResult();
+            // A centered crop translates box coordinates, but preserves mouse
+            // counts. Carry the pending relative movement across this resize only.
+            EnterCriticalSection(&g_moveLock);
+            const auto previousEpoch = inferenceEpoch;
             inferenceEpoch = ++g.inferenceEpoch;
+            if (centeredResize && g.moveEpoch == previousEpoch)
+                g.moveEpoch = inferenceEpoch;
+            else
+                g.moveDx = g.moveDy = 0;
+            LeaveCriticalSection(&g_moveLock);
             lastInferenceEpoch = inferenceEpoch;
 
             motion.reset(); // A crop/model switch changes the observation coordinate system.
@@ -500,30 +525,35 @@ void aimThread(int engineWanted)
             inputFrameTime = g_lastFrameTime.load();
             observationTimeMs = captureFrame.timestampMs > 0 ? captureFrame.timestampMs : frameClockMs();
         }
-        if (g.engine != engineWanted || g.inferPaused.load()) {
+        if (g.engine != engineWanted || g.inferPaused.load() || g.inferenceEpoch != inferenceEpoch) {
             captureFrame = {};
             continue;
         }
-        if (directCapture && (captureFrame.width != activeWidth || captureFrame.height != activeSize)) {
-            captureFrame = {};
-            // Capture can be restarted with a different source width while this model stays loaded.
-            const int width = activeWide ? captureSetRegion(wide_search::maxWidth, activeSize) :
-                (captureSetCrop(activeSize) ? activeSize : 0);
-            if (width && width != activeWidth) {
-                activeWidth = width; g.imgWidth = width;
-                lockMem = {}; motion.reset(); clearInferenceResult();
+        const bool mismatchedFrame = directCapture &&
+            (captureFrame.width != activeWidth || captureFrame.height != activeSize);
+        // Capture restart can reset the published geometry. Only the repair path
+        // takes the model lock, and a manual crop may have committed while waiting.
+        if (mismatchedFrame || g.imgSize != activeSize || g.imgWidth != activeWidth) {
+            std::lock_guard<std::mutex> geometryLock(g.modelMutex);
+            if (g.engine != engineWanted || g.inferPaused || g.inferenceEpoch != inferenceEpoch) continue;
+            if (mismatchedFrame) {
+                captureFrame = {};
+                const int width = activeWide ? captureSetRegion(wide_search::maxWidth, activeSize) :
+                    (captureSetCrop(activeSize) ? activeSize : 0);
+                if (width && width != activeWidth) {
+                    activeWidth = width; g.imgWidth = width;
+                    lockMem = {}; hasMovementTarget = false; motion.reset(); clearInferenceResult();
+                }
+                continue;
             }
-            continue;
+            g.imgSize = activeSize; g.imgWidth = activeWidth;
         }
         const int frameSize = activeSize, frameWidth = activeWidth;
-        // startCapture may have reset these while rebuilding the source graph.
-        g.imgSize = frameSize; g.imgWidth = frameWidth;
+        const float targetConfidence=confidence_calibration::effective(settings.conf,modelGroup?activeSize:0);
+        accuracy=confidence_calibration::inferenceFloor(targetConfidence,settings.crossClass>0);
         detectCount++;
         if (detectCount >= 100)
         {
-            accuracy = (settings.crossClass == 0) ? settings.conf : settings.crossConf;
-            if (accuracy < 0.1f) accuracy = 0.1f;
-
             double statMs = runTimer.ms();
             if (statMs > 0) g.inferFps = roundToInt(100000.0 / statMs);
             detectCount = 0;
@@ -596,6 +626,15 @@ void aimThread(int engineWanted)
             continue;
         }
         if (n > 99) n = 99;
+        // One threshold snapshot governs inference, display and target selection.
+        // Keep the fixed crosshair threshold even when target
+        // compensation becomes lower than it.
+        int accepted=0;
+        for(int i=0;i<n;++i) {
+            if(confidence_calibration::accepts(objs[i].prob,objs[i].label+1,settings.crossClass,targetConfidence))
+                objs[accepted++]=objs[i];
+        }
+        n=accepted;
 
         // ---------------- 画框数据 ----------------
         if (g.showImg.load())
@@ -632,12 +671,12 @@ void aimThread(int engineWanted)
         const auto& profile = profileSnapshot.profile;
         if (lastProfileToken != profileSnapshot.token) {
             lockMem = {};
+            hasMovementTarget = false;
             motion.reset();
             adaptiveRange.reset();
 
             prevNearestRange = 0;
             nearestX = nearestY = 0;
-            nearestRect = {};
             lastProfileToken = profileSnapshot.token;
         }
 
@@ -675,7 +714,7 @@ void aimThread(int engineWanted)
         {
             int cls = objs[i].label + 1;
             if (cls < 1 || cls > 10) continue;
-            if (objs[i].prob < settings.conf) continue;
+            if (objs[i].prob < targetConfidence) continue;
             if (!g.classEnabled[cls - 1]) continue;
 
             int tx = roundToInt(((double)objs[i].x + objs[i].x + objs[i].width) * 0.5) - centerX;
@@ -694,28 +733,25 @@ void aimThread(int engineWanted)
                 if (profile.prioLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.prioLockPos - 50)) * 0.01);
                 if (profile.prioLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.prioLockPos - 50)) * 0.01);
                 t.lockType = 1;
-                t.normRatio = normRatioRel(centerX, centerY, roundToInt(rx1), roundToInt(ry1), roundToInt(rx2), roundToInt(ry2));
             }
             else if (cls == profile.secondLock)
             {
                 if (profile.secondLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.secondLockPos - 50)) * 0.01);
                 if (profile.secondLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.secondLockPos - 50)) * 0.01);
                 t.lockType = 2;
-                t.normRatio = normRatioRel(centerX, centerY, roundToInt(rx1), roundToInt(ry1), roundToInt(rx2), roundToInt(ry2));
             }
             else if (cls == profile.thirdLock)
             {
                 if (profile.thirdLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.thirdLockPos - 50)) * 0.01);
                 if (profile.thirdLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.thirdLockPos - 50)) * 0.01);
                 t.lockType = 3;
-                t.normRatio = normRatioRel(centerX, centerY, roundToInt(rx1), roundToInt(ry1), roundToInt(rx2), roundToInt(ry2));
             }
             else
             {
                 t.lockType = 99;
-                t.normRatio = normRatioRel(centerX, centerY, roundToInt(rx1), roundToInt(ry1), roundToInt(rx2), roundToInt(ry2));
             }
 
+            t.normRatio = normRatioRel(centerX, centerY, roundToInt(rx1), roundToInt(ry1), roundToInt(rx2), roundToInt(ry2));
             t.distance = dist;
             t.lockX = tx;
             t.lockY = ty;
@@ -750,45 +786,48 @@ void aimThread(int engineWanted)
         lockParam.lockRange = profile.lockRange;
         lockParam.prevNearestRange = prevNearestRange;
         lockParam.moveInBox = profile.moveInBox;
-        const aimlock::Result picked = aimlock::select(cand, idx, lockParam, lockMem);
-        coefficient_move::Point compensation;
-        if (picked.index >= 0 && g.aimKeyDown.load()) {
-            EnterCriticalSection(&g_moveLock);
-            const auto dispatched=g.moveDispatchSequence.load();
-            const coefficient_move::Point totals{double(g.moveDispatchedX),double(g.moveDispatchedY)};
-            LeaveCriticalSection(&g_moveLock);
-            compensation = motion.update(profile.speedCompensationX, profile.speedCompensationY,
-                {cand[picked.index].dx,cand[picked.index].dy},lockMem,picked.sameTarget,
-                observationTimeMs,measuredInferCost,dispatched,totals);
+        const bool aimHeld = g.aimKeyDown.load();
+        const bool canMove = aimHeld && coefficient_move::finite(profile.moveFactor) && profile.moveFactor > 0;
+        std::uint64_t dispatched = 0;
+        coefficient_move::Point totals;
+        if (canMove) {
+            lockParam.holdFrames = 0; // A visible replacement can take over on this frame.
+            if (idx > 0) {
+                EnterCriticalSection(&g_moveLock);
+                dispatched = g.moveDispatchSequence.load(std::memory_order_relaxed);
+                totals = {double(g.moveDispatchedX), double(g.moveDispatchedY)};
+                LeaveCriticalSection(&g_moveLock);
+                if (hasMovementTarget) {
+                    lockParam.moveX = totals.x - previousTotals.x;
+                    lockParam.moveY = totals.y - previousTotals.y;
+                }
+                previousTotals = totals;
+            }
         }
-        else motion.reset(); // No extrapolated movement through lost detections or released keys.
+        const auto picked = aimlock::select(cand, idx, lockParam, lockMem);
+        const LockTarget* target = picked.index >= 0 ? &targets[picked.index] : nullptr;
+        if (!canMove || !target) {
+            motion.reset();
+            hasMovementTarget = false;
+        }
 
         // 注意：nearestX/nearestY 必须跨迭代保持（原版 局_最近距离x/y 是子程序级局部变量）。
         // 没选到目标时不清零，"上一次最近范围" 与画板上的锁定十字线才不会缩回中心。
-        keepGoing = true;
-        if (picked.index >= 0)
+        if (target)
         {
-            const LockTarget& t = targets[picked.index];
-            nearestX = t.lockX;
-            nearestY = t.lockY;
-            g.nearestDist = roundToInt(t.distance);
-            g.prioRatio = t.normRatio;
-            nearestRect = t.rect;
-            keepGoing = false;
+            nearestX = target->lockX;
+            nearestY = target->lockY;
+            g.nearestDist = roundToInt(target->distance);
+            g.prioRatio = target->normRatio;
         }
         else
         {
             // No current target: revoke any unconsumed movement from an older frame.
-            EnterCriticalSection(&g_moveLock);
-            g.moveDx = 0;
-            g.moveDy = 0;
-            LeaveCriticalSection(&g_moveLock);
+            clearPendingMove();
             g.nearestDist = 0;
         }
 
         if (modelGroup) {
-            // Use this frame's selected box, never the stale nearestRect retained after a lost lock.
-            const LockTarget* target = picked.index >= 0 ? &targets[picked.index] : nullptr;
             const auto box = target ? adaptive_capture::TargetBox{target->rect.x - (frameWidth-frameSize)*0.5, target->rect.y,
                 target->rect.width, target->rect.height} : adaptive_capture::TargetBox{};
             requestedSize = adaptiveRange.nextSize(g.aimPhysicalDown.load(), target != nullptr,
@@ -805,12 +844,9 @@ void aimThread(int engineWanted)
         g.triggerFire = false;
         g.triggerEpoch = inferenceEpoch;
 
-        if (!keepGoing)
+        if (target)
         {
-            double crossRatio = normRatioRel(centerX, centerY,
-                roundToInt(nearestRect.x), roundToInt(nearestRect.y),
-                roundToInt(nearestRect.x + nearestRect.width),
-                roundToInt(nearestRect.y + nearestRect.height));
+            const double crossRatio = target->normRatio;
 
             if (crossCount == 1 && g.crossTrack.load() && settings.crossTrigger)
             {
@@ -824,22 +860,28 @@ void aimThread(int engineWanted)
                 if (crossRatio < (double)settings.triggerRange && crossRatio > 0) g.triggerFire = true;
             }
 
-            // A confirmed lead at any nonzero strength may cross the observed
-            // center. Keep observing motion inside the dead zone to bootstrap it.
-            const bool inCenter = targets[picked.index].lockType == 1 &&
+            if (!canMove) {
+                clearPendingMove();
+                continue;
+            }
+            const bool inCenter = target->lockType == 1 &&
                 crossRatio > 0 && crossRatio <= (double)profile.centerRange / 100.0;
-            if (inCenter && !motion.leading())
-            {
-                EnterCriticalSection(&g_moveLock);
+            const bool newTarget = !hasMovementTarget || !picked.sameTarget;
+            hasMovementTarget = true;
+            const coefficient_move::Point error{double(nearestX), double(nearestY)};
+            const auto compensation = motion.update(profile.speedCompensationX, profile.speedCompensationY,
+                error, lockMem, picked.sameTarget, observationTimeMs, measuredInferCost, dispatched, totals);
+            // Serialize gain selection with consumption of the previous frame.
+            EnterCriticalSection(&g_moveLock);
+            if (newTarget) g.boostMovesRemaining = 2;
+            if (inCenter && !motion.leading()) {
                 g.moveDx = g.moveDy = 0;
                 LeaveCriticalSection(&g_moveLock);
                 continue;
             }
 
-            const auto move=speed_compensation::calculate({double(nearestX),double(nearestY)},
-                profile.moveFactor,compensation,motion.leadOffset(),motion.feedForward());
-
-            EnterCriticalSection(&g_moveLock);
+            const auto move = speed_compensation::calculate(error, profile.moveFactor, compensation,
+                motion.leadOffset(), motion.feedForward(), g.boostMovesRemaining > 0);
             g.moveDx = static_cast<int>(move.x);
             g.moveDy = static_cast<int>(move.y);
             g.moveProfileToken = profileSnapshot.token;

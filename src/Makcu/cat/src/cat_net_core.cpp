@@ -1,5 +1,8 @@
 #include "cat_net_core.h"
 
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+
 #include <iostream>
 #include <thread>
 
@@ -103,12 +106,37 @@ void CatNetCore::hidHandle(std::size_t receive_len) {
         return;
     }
 
-    std::lock_guard<std::mutex> state(state_mutex);
+    std::unique_lock state(state_mutex);
+    const auto& mouse = hid_data.mouse_data;
+    const auto& keyboard = hid_data.keyboard_data;
+    const bool changed = (mouse.code >= 0x110 && mouse.code <= 0x114 &&
+        mouse_state.isKeyPressed(mouse.code) != (mouse.value != 0)) ||
+        (keyboard.code > 0 && keyboard.code < 128 &&
+        keyboard_state.isKeyPressed(keyboard.code) != (keyboard.value != 0));
     mouse_state.updateKeyState(hid_data.mouse_data.code, hid_data.mouse_data.value);
     mouse_state.updateAxis(hid_data.mouse_data.mouseEvent.x, hid_data.mouse_data.mouseEvent.y, hid_data.mouse_data.mouseEvent.wheel);
 
     keyboard_state.updateKeyState(hid_data.keyboard_data.code, hid_data.keyboard_data.value);
     lock_state = hid_data.keyboard_data.lock;
+    if (changed) {
+        input_revision.fetch_add(1, std::memory_order_release);
+        state.unlock();
+        input_changed.notify_all();
+    }
+}
+
+void CatNetCore::waitForInputChange(uint64_t revision, int timeoutMs) {
+    std::unique_lock state(state_mutex);
+    input_changed.wait_for(state, std::chrono::milliseconds(timeoutMs),
+        [&] { return inputRevision() != revision || !is_monitor.load(); });
+}
+
+void CatNetCore::wakeInputWaiters() {
+    {
+        std::lock_guard state(state_mutex);
+        input_revision.fetch_add(1, std::memory_order_release);
+    }
+    input_changed.notify_all();
 }
 
 void CatNetCore::startReceive() {
@@ -169,7 +197,7 @@ CatNetCore::ErrorCode CatNetCore::sendCmd(CmdData data, int milliseconds) {
         return SOCKET_FAILED;
     }
     unsigned char iv[AES_BLOCK_SIZE];
-    generateRandomIV(iv, AES_BLOCK_SIZE);
+    if (BCryptGenRandom(nullptr, iv, sizeof(iv), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return ENCRYPTION_FAILED;
     unsigned char cmd_buf[sizeof(CmdData)];
     memcpy(cmd_buf, &data, sizeof(CmdData));
 

@@ -250,6 +250,13 @@ int main() {
         eventually([] { return !boxButtonState(1); }, 500, "CAT physical up monitor");
         peer.button(true, 2);
         eventually([] { return boxButtonState(2); }, 500, "CAT right down monitor");
+        const auto rightDownRevision = session->device.inputRevision();
+        peer.button(true, 2);
+        peer.keyboard(30, true);
+        eventually([] { return boxKeyState(1030); }, 500, "keyboard edge after repeated mouse report");
+        check(session->device.inputRevision() == rightDownRevision + 1, "unchanged button report does not wake idle scans");
+        peer.keyboard(30, false);
+        eventually([] { return !boxKeyState(1030); }, 500, "keyboard release before hotkey scan");
         g.crossTrack = false;
         g.running = true;
         hotkeyThread();
@@ -307,7 +314,24 @@ int main() {
         check(pendingKeyboardReleases.none() && peer.snapshot().back()[0] == 4 && peer.snapshot().back()[3] == 0, "reconnect releases keyboard before use");
         g.rangePressKey = 1057;
         keyboardTick(GetTickCount64(), 50, 75);
+        boxSetRangePressActive(false);
+        keyboardTick(GetTickCount64(), 50, 75);
+        std::thread repeatWorker(keyboardWorker);
+        try {
+            const auto before = peer.snapshot().size();
+            boxSetRangePressActive(true);
+            eventually([&] { return peer.snapshot().size() > before; }, 500, "idle keyboard worker wakes on activation");
+            boxSetRangePressActive(false);
+            eventually([&] { return peer.snapshot().back()[3] == 0; }, 500, "worker releases on physical up");
+            boxSetRangePressActive(true);
+            eventually([&] { return peer.snapshot().back()[3] == 1; }, 500, "second activation reaches peer");
+        } catch (...) {
+            boxStopKeyboard();
+            repeatWorker.join();
+            throw;
+        }
         boxStopKeyboard();
+        repeatWorker.join();
         check(!repeatHeld && peer.snapshot().back()[3] == 0, "application exit releases held keyboard");
         auto stoppedCount = peer.snapshot().size();
         keyboardTick(GetTickCount64(), 50, 75);

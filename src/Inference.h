@@ -79,6 +79,7 @@ struct CaptureFrame {
     double timestampMs = 0; // Monotonic publication time of this exact frame.
 };
 bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned timeoutMs);
+bool captureIsRunning(); // Actual graph state, including failed restart attempts.
 bool captureSetCrop(int size); // Changes the next frame crop without rebuilding DirectShow.
 // Centered rectangle, clipped to the source width; returns applied width, or 0.
 int captureSetRegion(int width, int height);

@@ -14,7 +14,6 @@
 #include <stdexcept>
 
 using Clock = std::chrono::steady_clock;
-struct Timing { double preprocess, inference, postprocess, total; };
 static double ms(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
@@ -26,13 +25,13 @@ public:
     }
     ~BenchDetector() { saga::trt_destroy(); }
     void setMaxDetections(int) {}
-    size_t timed(const cv::Mat& image, Timing& timing) {
+    size_t timed(const cv::Mat& image, double& totalMs) {
         DetectObject objects[99];
         const auto begin = Clock::now();
         const int count = trtDetectBgr(image.data, image.cols, image.rows, image.step, .25f, .45f, objects);
         const auto end = Clock::now();
         if (count < 0) throw std::runtime_error(saga::trt_last_error());
-        timing = {NAN, NAN, NAN, ms(begin, end)};
+        totalMs = ms(begin, end);
         return size_t(count);
     }
 };
@@ -79,27 +78,30 @@ int wmain(int argc, wchar_t** argv) {
         for (int i = 0; i < 20; ++i) {
             if (!captureAcquire(frame, sequence, 2000)) throw std::runtime_error("Capture timed out during warmup");
             cv::Mat image(frame.height, frame.width, CV_8UC3, const_cast<BYTE*>(frame.bmp + 54), frame.stride);
-            Timing timing;
+            double timing;
             detector.timed(image, timing);
             image.release(); frame = {};
         }
-        std::vector<double> preprocess, inference, postprocess, total, acquireToResult;
+        std::vector<double> total, acquireToResult, publishToAcquire, publishToResult;
         std::cout << "cuda_graph=" << bool(::detector->graphExec)
-                  << " blocking_sync=" << bool(::detector->completion) << '\n';
+                  << " blocking_sync=" << ::detector->blockingSync << '\n';
         unsigned long long first = 0, last = 0, detections = 0;
         const auto begin = Clock::now();
         while (Clock::now() - begin < std::chrono::seconds(seconds)) {
             if (!captureAcquire(frame, sequence, 100)) continue;
             const auto acquired = Clock::now();
+            const double publishedAt = frame.timestampMs;
             if (!first) first = sequence;
             last = sequence;
             cv::Mat image(frame.height, frame.width, CV_8UC3, const_cast<BYTE*>(frame.bmp + 54), frame.stride);
-            Timing timing;
+            double timing;
             detections += detector.timed(image, timing);
             image.release(); frame = {};
-            acquireToResult.push_back(ms(acquired, Clock::now()));
-            preprocess.push_back(timing.preprocess); inference.push_back(timing.inference);
-            postprocess.push_back(timing.postprocess); total.push_back(timing.total);
+            const auto completed = Clock::now();
+            acquireToResult.push_back(ms(acquired, completed));
+            publishToAcquire.push_back(ms(Clock::time_point{}, acquired) - publishedAt);
+            publishToResult.push_back(ms(Clock::time_point{}, completed) - publishedAt);
+            total.push_back(timing);
         }
         const double elapsed = ms(begin, Clock::now()) / 1000;
         if (total.empty()) throw std::runtime_error("No completed frames");
@@ -114,8 +116,8 @@ int wmain(int argc, wchar_t** argv) {
                   << " unprocessed_frames=" << published - total.size() << " last_processed_sequence=" << last
                   << " seconds=" << elapsed << " completed_fps=" << total.size() / elapsed
                   << " published_fps=" << published / elapsed << " detections=" << detections << '\n';
-        stats("preprocess", preprocess); stats("inference", inference); stats("postprocess", postprocess);
         stats("inference_call", total); stats("acquired_to_result", acquireToResult);
+        stats("published_to_acquired", publishToAcquire); stats("published_to_result", publishToResult);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

@@ -115,6 +115,16 @@ static void independentAxes() {
 int main() {
     std::cout<<std::unitbuf;
     independentAxes();
+    // A 300:400 diagonal normalizes to 60:80. Cap the configured factor
+    // before tripling it, scale catch-up, and retain feed in command units.
+    for (double factor : {10., 12.}) {
+        const auto fast=speed_compensation::calculate({300,-400},factor,{.5,-.5},{},{2,-2},true);
+        const auto normal=speed_compensation::calculate({300,-400},factor,{.5,-.5},{},{2,-2});
+        assert(fast.x==1817 && fast.y==-2417);
+        assert(normal.x==607 && normal.y==-807);
+    }
+    const auto fractional=speed_compensation::calculate({1,-1},.4,{},{},{},true);
+    assert(fractional.x==1 && fractional.y==-1);
     Controller c;Point extra;
     zero(c.update(20,{30,0},person(30),false,1000,3,0));
     zero(c.update(20,{30,0},person(30),true,1010,3,1));

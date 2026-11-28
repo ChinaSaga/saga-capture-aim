@@ -116,6 +116,36 @@ void module(const wchar_t* name) {
     require(GetModuleFileNameW(loaded, filename, 32768) > 0, "Cannot retrieve loaded runtime path");
     std::cout << "loaded " << utf8(name) << "=" << utf8(filename) << '\n';
 }
+void comparePackedFrames(const std::filesystem::path& engine, const cv::Mat& source) {
+    if (!detector->packedInput.available()) return;
+    Detector host;
+    host.load(engine);
+    host.packedInput.reset();
+    const auto shape = detector->shape;
+    cv::Mat tight;
+    cv::resize(source, tight, shape);
+    cv::Mat backing(shape.height, shape.width + 47, CV_8UC3);
+    auto roi = backing(cv::Rect(3, 0, shape.width, shape.height));
+    tight.copyTo(roi);
+    auto padded = tight(cv::Rect(7, 0, shape.width - 45, shape.height - 12));
+    cv::Mat ramp(shape, CV_8UC3);
+    for (size_t i = 0; i < ramp.total() * 3; ++i) ramp.data[i] = static_cast<unsigned char>(i);
+    std::vector<unsigned char> input(host.inputBytes);
+    auto& api = trt::library();
+    for (const cv::Mat& image : {padded, tight, padded, roi, ramp, padded, tight}) {
+        Results expected, actual;
+        const int n = host.detect(image, .25f, .45f, expected.objects.data());
+        const int m = detector->detect(image, .25f, .45f, actual.objects.data());
+        same(expected.finish(n), actual.finish(m), "packed and host normalization");
+        require(detector->usePacked == (image.size() == shape), "Incorrect packed/letterbox path");
+        require(!std::memcmp(host.cpuOutput, detector->cpuOutput, host.outputBytes), "Raw engine output changed");
+        trt::checkCuda(api.cudaMemcpyAsync(input.data(), detector->gpuInput, input.size(), cudaMemcpyDeviceToHost, detector->stream),
+            "Read normalized tensor for verification");
+        trt::checkCuda(api.cudaStreamSynchronize(detector->stream), "Wait for normalized tensor");
+        require(!std::memcmp(host.cpuInput, input.data(), input.size()), "FP16 input tensor changed");
+    }
+    std::cout << "PASS packed/letterbox transitions, compact and strided crops, all byte values, identical FP16 tensors, raw outputs and detections\n";
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -164,7 +194,10 @@ int wmain(int argc, wchar_t** argv) {
             same(changedReference, direct(changed), "changed content / CUDA graph");
             require(rawOutput() == changedRaw, "CUDA graph reused stale image data");
             same(reference, direct(image), "restore original content / CUDA graph");
-            if (cycle == 0) { module(L"nvinfer_11.dll"); module(L"cudart64_13.dll"); }
+            if (cycle == 0) {
+                module(L"nvinfer_11.dll"); module(L"cudart64_13.dll");
+                comparePackedFrames(engine, image);
+            }
             saga::trt_destroy();
         }
         std::cout << "PASS direct BGR, padded stride, encoded/top-down BMP, out[99] guard, fresh CUDA graph inputs and three reload/destroy cycles\n";

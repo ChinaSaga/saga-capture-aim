@@ -5,6 +5,7 @@
 #include "Makcu/cat/include/catdevice.h"
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <array>
 #include <bitset>
@@ -29,6 +30,8 @@ int repeatKey = 0; // Linux code; protected by routeMutex.
 bool repeatHeld = false;
 ULONGLONG repeatDue = 0;
 std::atomic<bool> keyboardStopped{false};
+std::mutex keyboardWakeMutex;
+std::condition_variable keyboardWake;
 void releaseRepeat(const std::shared_ptr<CatSession>& session) {
     if (repeatHeld && session && session->device.keyUp(static_cast<uint16_t>(repeatKey)) != cat::ErrorCode::SUCCESS) {
         pendingKeyboardReleases.set(repeatKey);
@@ -40,16 +43,16 @@ void releaseRepeat(const std::shared_ptr<CatSession>& session) {
 }
 
 // One transition per tick, without catching up missed presses after network delays.
-void keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
+bool keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
     std::lock_guard<std::mutex> route(routeMutex);
     const auto session = activeCat.load();
     const int selected = g.rangePressKey.load();
     const int wanted = !keyboardStopped && g.running && g.rangePressActive &&
         session && session->online && selected > 1000 && selected <= 1127 ? selected - 1000 : 0;
     if (repeatKey != wanted || (session && !session->online)) releaseRepeat(session);
-    if (!wanted || !session->online) return;
+    if (!wanted || !session->online) return false;
     if (!repeatKey) repeatKey = wanted;
-    if (now < repeatDue) return;
+    if (now < repeatDue) return true;
     if (repeatHeld) {
         releaseRepeat(session);
         if (session->online) { repeatKey = wanted; repeatDue = GetTickCount64() + gapMs; }
@@ -60,12 +63,21 @@ void keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
             session->online = false;
         repeatDue = GetTickCount64() + holdMs;
     }
+    return true;
 }
 void keyboardWorker() {
     std::mt19937 random(std::random_device{}());
     std::uniform_int_distribution<int> hold(35, 65), gap(55, 95);
+    bool repeatPending = false;
     while (g.running && !keyboardStopped) {
-        keyboardTick(GetTickCount64(), hold(random), gap(random));
+        if (!repeatPending && !g.rangePressActive) {
+            std::unique_lock lock(keyboardWakeMutex);
+            keyboardWake.wait(lock, [] {
+                return g.rangePressActive.load() || keyboardStopped.load() || !g.running.load();
+            });
+            continue;
+        }
+        repeatPending = keyboardTick(GetTickCount64(), hold(random), gap(random));
         Sleep(5);
     }
     boxStopKeyboard();
@@ -125,6 +137,7 @@ void switchRoute(std::shared_ptr<CatSession> next) {
     if (old) old->online = false;
     activeCat.store(std::move(next));
     routeGeneration.fetch_add(1);
+    if (old) old->device.wakeInputWaiters();
     if (old || activeCat.load()) runtime_log::write("[hw] 控制设备切换为 %s", activeCat.load() ? "CAT" : "MAKCU（可用时）");
 }
 void catWorker() {
@@ -231,8 +244,21 @@ void boxStart() {
     std::thread(keyboardWorker).detach();
 }
 
+void boxSetRangePressActive(bool active) {
+    if (g.rangePressActive.load() == active) return;
+    {
+        std::lock_guard lock(keyboardWakeMutex);
+        g.rangePressActive = active;
+    }
+    if (active) keyboardWake.notify_one();
+}
+
 void boxStopKeyboard() {
-    keyboardStopped = true;
+    {
+        std::lock_guard lock(keyboardWakeMutex);
+        keyboardStopped = true;
+    }
+    keyboardWake.notify_one();
     std::lock_guard<std::mutex> route(routeMutex);
     releaseRepeat(activeCat.load());
 }
@@ -345,23 +371,26 @@ void boxUp(int key) {
 bool boxButtonState(int key) {
     const int index = buttonIndex(key);
     if (index < 0) return false;
+    const auto generation = routeGeneration.load();
+    if (auto session = activeCat.load()) {
+        // CAT reports already update local state asynchronously.
+        return session->online && session->device.isMouseButtonPressed(buttons[index]) &&
+            session->online && generation == routeGeneration.load();
+    }
     // Serialize only readers of this button, never device output. In particular,
     // concurrent web/camp reads must not queue duplicate Ferrum serial queries.
     auto& sample = buttonSamples[index];
     std::lock_guard<std::mutex> lock(sample.mutex);
-    const auto generation = routeGeneration.load();
-    auto session = activeCat.load();
-    const bool online = session ? session->online && session->device.isMonitoring() : saga::makcuIsConnected() != 0;
+    const bool online = generation == routeGeneration.load() && saga::makcuIsConnected();
     if (!online) { sample.valid = false; return false; }
     const auto now = std::chrono::steady_clock::now();
     if (sample.valid && sample.generation == generation && now - sample.sampledAt < buttonSampleAge)
         return generation == routeGeneration.load() && sample.pressed;
-    const bool pressed = session ? session->device.isMouseButtonPressed(buttons[index]) :
-        saga::makcuMouseButtonState(key) != 0;
+    const bool pressed = saga::makcuMouseButtonState(key) != 0;
     // A slow query may span a route change. Do not publish the previous route's
     // held key as a fresh sample for the new device.
     if (generation != routeGeneration.load() ||
-        (session ? !session->online || !session->device.isMonitoring() : !saga::makcuIsConnected())) {
+        !saga::makcuIsConnected()) {
         sample.valid = false;
         return false;
     }
@@ -380,7 +409,15 @@ bool boxKeyState(int key) {
     return boxButtonState(key);
 }
 
-BoxInputScan::BoxInputScan() : generation_(routeGeneration.load()) {}
+BoxInputScan::BoxInputScan() : generation_(routeGeneration.load()) {
+    if (auto session = activeCat.load()) inputRevision_ = session->device.inputRevision();
+}
+
+void BoxInputScan::waitWhileIdle() const {
+    auto session = activeCat.load();
+    if (!session || !session->online || generation_ != routeGeneration.load()) return;
+    session->device.waitForInputChange(inputRevision_, 48);
+}
 
 bool BoxInputScan::keyDown(int key) {
     const int index = key > 1000 && key <= 1127 ? key - 1000 + 4 : buttonIndex(key);

@@ -171,6 +171,12 @@ namespace cat {
         return static_cast<ErrorCode>(result);
     }
 
+    uint64_t Device::inputRevision() const { return m_impl->catNet->inputRevision(); }
+    void Device::waitForInputChange(uint64_t revision, int timeoutMs) {
+        m_impl->catNet->waitForInputChange(revision, timeoutMs);
+    }
+    void Device::wakeInputWaiters() { m_impl->catNet->wakeInputWaiters(); }
+
     bool Device::isMouseButtonPressed(MouseButton button) {
         if (!m_impl->monitoring.load()) {
             return false;

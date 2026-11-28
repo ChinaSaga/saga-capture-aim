@@ -6,9 +6,10 @@
 // ============================================================================
 void hotkeyThread()
 {
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         BoxInputScan input;
         const auto readKey = [&](int key, bool& state) {
             state = input.keyDown(key);
@@ -24,7 +25,7 @@ void hotkeyThread()
         g.aimKeyDown = g.aimProfiles.activate(alwaysOn ? 0 : physical, config.revision);
         // Repeat only while a configured aim key is physically held, even in always-on mode.
         g.aimPhysicalDown = physical >= 0;
-        g.rangePressActive = g.rangePressKey.load() > 1000 && g.aimPhysicalDown.load();
+        boxSetRangePressActive(g.rangePressKey.load() > 1000 && g.aimPhysicalDown.load());
 
         // 准星追踪（原版为"只置真不自动复位"的锁存行为，由准星监控线程复位）
         bool track = g.crossTrack.load();
@@ -42,6 +43,9 @@ void hotkeyThread()
         g.triggerDown = tdown;
 
         sleepMs(2);
+        // CAT button edges wake idle scans. Held inputs keep the active cadence.
+        if (!alwaysOn && physical < 0 && !track && !tdown && g.running.load())
+            input.waitWhileIdle();
     }
 }
 
@@ -52,9 +56,10 @@ void crosshairWatchThread()
 {
     bool first = true;
     RunTimer timer;
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         if (settings.aimContinuous)
         {
             if (g.aimKeyDown.load())
@@ -124,9 +129,10 @@ void campWatchThread()
 void lockTypeUpdateThread()
 {
     int lastCamp = 0;
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         int camp = g.camp.load();
         const bool* src = nullptr;
 

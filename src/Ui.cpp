@@ -2,6 +2,7 @@
 #include "App.h"
 #include "BoxController.h"
 #include "RuntimeLog.h"
+#include "EncodedImage.h"
 #include "CaptureTaskUi.h"
 using namespace capture_task_ui;
 #include "AppExit.h"
@@ -41,7 +42,8 @@ static SRWLOCK g_canvasLock = SRWLOCK_INIT;
 static bool g_hasFrame = false;
 // Owned only by the window thread. A repaint must still have complete pixels
 // when the render thread is resizing/annotating the next frame under the lock.
-static unsigned char g_presentPixels[kBoard * kBoard * 4] = {};
+static HBITMAP g_presentDib = nullptr;
+static void* g_presentPixels = nullptr;
 static bool g_hasPresentedFrame = false;
 static double g_imageScale = 1.0;
 static int g_sourceWidth = 0; // Protected by g_canvasLock.
@@ -138,7 +140,16 @@ static void boardInit()
     bi.biCompression = BI_RGB;
 
     g_dib = CreateDIBSection(g_memDC, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &g_bits, nullptr, 0);
-    SelectObject(g_memDC, g_dib);
+    g_presentDib = CreateDIBSection(g_memDC, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &g_presentPixels, nullptr, 0);
+    if (!g_memDC || !g_dib || !g_presentDib || !SelectObject(g_memDC, g_dib)) {
+        if (g_dib) DeleteObject(g_dib);
+        if (g_presentDib) DeleteObject(g_presentDib);
+        if (g_memDC) DeleteDC(g_memDC);
+        g_memDC = nullptr;
+        g_dib = g_presentDib = nullptr;
+        g_bits = g_presentPixels = nullptr;
+        return;
+    }
 
     // Fixed native-pixel label font; never stretch the text with the source image.
     int fontHeight = -14;
@@ -167,6 +178,8 @@ static void boardDrawPixels(const cv::Mat& image)
         int width = (std::max)(1, (int)std::round(image.cols * g_imageScale));
         int height = (std::max)(1, (int)std::round(image.rows * g_imageScale));
         g_imageX = (kBoard - width) / 2; g_imageY = (kBoard - height) / 2;
+        // Direct board-sized writes replace every pixel, including old overlays.
+        if (image.cols != kBoard || image.rows != kBoard) boardClear();
         static cv::Mat resized;
         const cv::Mat* pixels = &image;
         if (image.cols != width || image.rows != height) {
@@ -194,7 +207,14 @@ static void boardDrawImage(const std::vector<unsigned char>& encoded)
     g_hasFrame = false;
     if (!g_bits || encoded.empty()) return;
     try {
-        auto decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+        encoded_image::BgrView view;
+        cv::Mat decoded;
+        if (encoded_image::topDownBgr(encoded.data(), encoded.size(), view)) {
+            decoded = cv::Mat(view.height, view.width, CV_8UC3,
+                const_cast<unsigned char*>(encoded.data() + view.offset), view.stride);
+        } else {
+            decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+        }
         const int size = g.imgSize;
         const int width = g.imgWidth;
         if ((g.adaptiveCapture || g.fullScreenSearch) && size > 0 && width > 0 && decoded.cols >= width && decoded.rows >= size)
@@ -239,7 +259,6 @@ static void canvasDrawImpl(const std::vector<unsigned char>* encoded, const Capt
     first = false;
     if (trace) runtime_log::write("[preview] 首次预览开始");
     boardInit();
-    boardClear();
     if (raw)
         boardDrawPixels(cv::Mat(raw->height, raw->width, CV_8UC3,
             const_cast<unsigned char*>(raw->bmp + 54), raw->stride));
@@ -323,12 +342,14 @@ void canvasDrawCapture(const CaptureFrame& frame)
 static void boardPaint(HDC dc)
 {
     const bool show = g.showImg.load();
-    if (show && TryAcquireSRWLockShared(&g_canvasLock)) {
-        if (g_hasFrame && g_bits) {
-            std::memcpy(g_presentPixels, g_bits, sizeof(g_presentPixels));
+    if (show && TryAcquireSRWLockExclusive(&g_canvasLock)) {
+        if (g_hasFrame && SelectObject(g_memDC, g_presentDib) == g_dib) {
+            std::swap(g_dib, g_presentDib);
+            std::swap(g_bits, g_presentPixels);
             g_hasPresentedFrame = true;
+            g_hasFrame = false;
         }
-        ReleaseSRWLockShared(&g_canvasLock);
+        ReleaseSRWLockExclusive(&g_canvasLock);
     }
     if (show && g_hasPresentedFrame) {
         BITMAPINFO bitmap{};

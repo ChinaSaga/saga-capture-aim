@@ -133,6 +133,49 @@ int main() {
         boardPaint(target);
         checkPreview(reference);
 
+        // Compare encoded preview to the legacy decoder, including every
+        // letterbox byte. Different prefill values expose any stale border.
+        const auto checkEncoded = [&](const std::vector<unsigned char>& bytes, cv::Rect crop = {}) {
+            auto decoded = cv::imdecode(bytes, cv::IMREAD_COLOR);
+            require(!decoded.empty(), "invalid reference fixture");
+            if (crop.area()) decoded = decoded(crop);
+            const double scale = double(kBoard) / (std::max)(decoded.cols, decoded.rows);
+            const cv::Size size((std::max)(1, int(std::round(decoded.cols * scale))),
+                (std::max)(1, int(std::round(decoded.rows * scale))));
+            cv::Mat scaled, bgra(kBoard, kBoard, CV_8UC4, cv::Scalar::all(0));
+            cv::resize(decoded, scaled, size, 0, 0, scale < 1 ? cv::INTER_AREA : cv::INTER_LINEAR);
+            auto dst = bgra(cv::Rect((kBoard-size.width)/2, (kBoard-size.height)/2, size.width, size.height));
+            cv::cvtColor(scaled, dst, cv::COLOR_BGR2BGRA);
+            std::memset(g_bits, 0xed, kBoard * kBoard * 4);
+            boardDrawImage(bytes);
+            require(g_hasFrame && std::memcmp(g_bits, bgra.data, kBoard * kBoard * 4) == 0,
+                "encoded preview differs from decoder reference or retains old pixels");
+        };
+        cv::Mat odd(63, 319, CV_8UC3);
+        cv::RNG(19).fill(odd, cv::RNG::UNIFORM, 0, 256);
+        std::vector<unsigned char> bottomUp, png;
+        cv::imencode(".bmp", odd, bottomUp);
+        cv::imencode(".png", odd, png);
+        auto topDown = bottomUp;
+        const int negativeHeight = -odd.rows;
+        std::memcpy(topDown.data() + 22, &negativeHeight, 4);
+        encoded_image::BgrView bgr;
+        require(encoded_image::topDownBgr(topDown.data(), topDown.size(), bgr) &&
+            bgr.stride > static_cast<size_t>(odd.cols * 3), "top-down padded fixture required");
+        for (int y = 0; y < odd.rows; ++y)
+            std::memcpy(topDown.data() + bgr.offset + y * bgr.stride, odd.ptr(y), odd.cols * 3);
+        checkEncoded(bottomUp);
+        checkEncoded(png);
+        checkEncoded(topDown);
+        auto previousWidth = g.imgWidth.load(), previousSize = g.imgSize.load();
+        const bool previousAdaptive = g.adaptiveCapture;
+        g.adaptiveCapture = true; g.imgWidth = 31; g.imgSize = 31;
+        checkEncoded(topDown, cv::Rect((odd.cols-31)/2, (odd.rows-31)/2, 31, 31));
+        g.imgWidth = previousWidth; g.imgSize = previousSize; g.adaptiveCapture = previousAdaptive;
+        topDown.pop_back();
+        boardDrawImage(topDown);
+        require(!g_hasFrame, "truncated padded BMP published a partial image");
+
         std::vector<unsigned char> input(54 + 320 * 320 * 3);
         for (int y = 0; y < 320; ++y)
             for (int x = 0; x < 320; ++x) {
@@ -146,6 +189,8 @@ int main() {
         const auto* rendered = static_cast<unsigned char*>(g_bits);
         std::vector<unsigned char> expected(rendered, rendered + kBoard * kBoard * 4);
         boardPaint(target);
+        require(g_presentPixels == rendered && g_bits != rendered,
+            "presentation must retain the completed DIB and give the producer a separate surface");
         checkPreview(expected); // Also catches a flipped DIB or wrong channel order.
 
         require(wndProc(window, WM_ERASEBKGND, reinterpret_cast<WPARAM>(target), 0) == 1, "background erase failed");
@@ -176,6 +221,7 @@ int main() {
         checkPreview(expected); // Failed/missing next frame retains the completed one.
         std::fill(input.begin() + 54, input.end(), 37);
         canvasDrawCapture(frame);
+        rendered = static_cast<unsigned char*>(g_bits);
         expected.assign(rendered, rendered + kBoard * kBoard * 4);
         boardPaint(target);
         checkPreview(expected);

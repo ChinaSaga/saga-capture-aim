@@ -5,6 +5,7 @@
 
 void boxStart();
 void boxStopKeyboard();
+void boxSetRangePressActive(bool active);
 void boxConfigure(HWND owner);
 const char* boxStatus();
 void boxMove(int x, int y);
@@ -13,7 +14,7 @@ bool boxLastMoveNeedsDelay();
 void boxDown(int key);
 void boxUp(int key);
 // Shared across hotkeys, the web status and camp monitoring. Each mouse button
-// is sampled at most once per 2 ms; route changes invalidate the cached sample.
+// uses pushed CAT state or the shared 2 ms MAKCU serial sample.
 bool boxButtonState(int key);
 // 1/2/3/5/6: existing mouse IDs. 1000 + Linux input code: CAT keyboard.
 bool boxKeyState(int key);
@@ -24,7 +25,9 @@ class BoxInputScan {
 public:
     BoxInputScan();
     bool keyDown(int key);
+    void waitWhileIdle() const;
 private:
     unsigned long long generation_;
+    unsigned long long inputRevision_ = 0;
     std::array<signed char, 132> states_{}; // 5 mouse + 127 keyboard keys.
 };

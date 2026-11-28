@@ -8,6 +8,7 @@
 #include <iostream>
 #include <thread>
 #include <atomic>
+#include <future>
 
 int main() {
     using http_request::State;
@@ -48,10 +49,32 @@ int main() {
     assert(assembler.push(tail, 3, 1, 32, frame) && frame.size() == 3);
 
     RuntimeSettingsStore store;
+    RuntimeSettingsStore::Reader reader(store);
     std::atomic<bool> done{false};
     std::thread writer([&] { for (int i=1; i<=100000; ++i) { RuntimeSettings s; s.lockFreq=i; s.delayFreq=-i; store.replace(s); } done=true; });
-    do { const auto s=store.snapshot(); assert((s.lockFreq == 100 && s.delayFreq == 200) || s.lockFreq == -s.delayFreq); } while (!done);
+    do {
+        const auto& s = reader.get();
+        assert((s.lockFreq == 100 && s.delayFreq == 200) || s.lockFreq == -s.delayFreq);
+    } while (!done);
     writer.join();
+    assert(reader.get().lockFreq == 100000 && store.snapshot().delayFreq == -100000);
+    using namespace std::chrono_literals;
+    auto shot = std::async(std::launch::async, [&] { return store.waitUntilEnabled(&RuntimeSettings::autoShot); });
+    auto move = std::async(std::launch::async, [&] { return store.waitUntilEnabled(&RuntimeSettings::threadMove); });
+    auto updated = store.snapshot();
+    updated.autoShot = true;
+    store.replace(updated);
+    assert(shot.wait_for(2s) == std::future_status::ready && shot.get());
+    assert(move.wait_for(10ms) == std::future_status::timeout);
+    assert(reader.get().autoShot && !reader.get().threadMove);
+    updated.threadMove = true;
+    store.replace(updated);
+    assert(move.wait_for(2s) == std::future_status::ready && move.get());
+    assert(store.waitUntilEnabled(&RuntimeSettings::threadMove));
+    store.replace(RuntimeSettings{});
+    auto stopped = std::async(std::launch::async, [&] { return store.waitUntilEnabled(&RuntimeSettings::autoShot); });
+    store.stopWaiters();
+    assert(stopped.wait_for(2s) == std::future_status::ready && !stopped.get());
     assert(config_value::integer("2147483648") == 0 && config_value::integer("42x") == 0);
     for (const auto value : {"nan", "inf", "-inf", "1e999"}) assert(config_value::number(value) == 0);
     assert(config_value::number("0.618") == .618f);

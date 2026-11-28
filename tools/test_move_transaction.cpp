@@ -47,6 +47,7 @@ void RunTimer::start() {}
 double RunTimer::ms() const { return 0; }
 double round2(double value) { return value; }
 int sent = 0;
+int lastTrajectorySteps = 0;
 bool publishDuringMove = false;
 void makcuMove(float x, float y) {
     ++sent;
@@ -58,9 +59,9 @@ void makcuMove(float x, float y) {
         aimMoveOnce(); // A second consumer cannot send concurrently.
     }
 }
-void trajMove3(float x, float y) { makcuMove(x, y); }
-void trajMove5(float x, float y) { makcuMove(x, y); }
-void trajMove10(float x, float y) { makcuMove(x, y); }
+void trajMove3(float x, float y) { lastTrajectorySteps=3; makcuMove(x, y); }
+void trajMove5(float x, float y) { lastTrajectorySteps=5; makcuMove(x, y); }
+void trajMove10(float x, float y) { lastTrajectorySteps=10; makcuMove(x, y); }
 static void publish() {
     g.moveDx = 10; g.moveDy = 20;
     g.moveEpoch = g.inferenceEpoch;
@@ -71,9 +72,10 @@ int main() {
     InitializeCriticalSection(&g_moveLock); InitializeCriticalSection(&g_drawLock);
     auto settings = g.settings.snapshot(); settings.delayFreq = 0; settings.moveDelay = 1;
     g.settings.replace(settings); g.aimKeyDown = true;
+    g.boostMovesRemaining = 2;
     publish(); publishDuringMove = true; aimMoveOnce();
     assert(sent == 1 && g.moveDx == 30 && g.moveDy == 40);
-    assert(g.moveDispatchSequence==1);
+    assert(g.moveDispatchSequence==1 && g.boostMovesRemaining==1);
     assert(g.moveDispatchedX==10 && g.moveDispatchedY==20);
     publishDuringMove = false; publish(); g_lastFrameTime = 0; aimMoveOnce();
     assert(sent == 1 && g.moveDx == 0);
@@ -82,8 +84,25 @@ int main() {
     publish(); inferPause(true); inferPause(false); aimMoveOnce(); assert(sent == 1);
     publish(); g.moveProfileToken = 0; aimMoveOnce(); assert(sent == 1);
     publish(); aimMoveOnce(); aimMoveOnce(); assert(sent == 2);
-    assert(g.moveDispatchSequence==2); // Invalid/stale/concurrent consumers never count as tracking.
+    assert(g.moveDispatchSequence==2 && g.boostMovesRemaining==0); // Count only a valid nonzero trajectory.
     assert(g.moveDispatchedX==20 && g.moveDispatchedY==40);
+    settings.moveDelay = 5; settings.delayFreq = 200;
+    g.settings.replace(settings); g.delayStarted = true;
+    publish(); aimMoveOnce();
+    assert(sent == 2 && g.moveDx == 10); // User-configured interval retains the latest frame.
+    settings.delayFreq = 0; g.settings.replace(settings); aimMoveOnce();
+    assert(sent == 3 && lastTrajectorySteps == 5 && g.moveDispatchSequence == 3 && g.boostMovesRemaining == 0);
+    publish(); g.aimKeyDown = false; aimMoveOnce(); g.aimKeyDown = true;
+    assert(sent == 3 && g.moveDx == 0);
+    publish(); clearPendingMove(); aimMoveOnce(); // Empty detection retains no pending motion.
+    assert(sent == 3 && g.moveDispatchSequence == 3);
+    for (int steps : {3, 10}) {
+        settings.moveDelay = steps; g.settings.replace(settings);
+        publish(); aimMoveOnce(); aimMoveOnce();
+        assert(lastTrajectorySteps == steps);
+    }
+    assert(sent == 5 && g.moveDispatchSequence == 5);
+    assert(g.moveDispatchedX == 50 && g.moveDispatchedY == 100);
     g.triggerEpoch = g.inferenceEpoch.load(); g.triggerFire = g.triggerDown = true;
     g.resultFrameTime = 0; g.running = true; triggerThread();
     assert(presses == 0 && releases == 0);

@@ -31,6 +31,7 @@ for (const [data,expected] of [
 context.rangeData={'模型加载状态':'模型不可用，推理已停止'};
 vm.runInContext('更新实时截图(rangeData)',context);
 assert.equal(elements.get('模型加载状态').textContent,'模型不可用，推理已停止');
+for (const retired of ['准星精度','实际识别精度','精度自动补偿']) assert(!page.includes(retired));
 const refresh = () => vm.runInContext('刷新模型列表()', context);
 (async () => {
     response = { ok: false, status: 500, json: async () => ({ error: '拒绝访问 (5)', directory: 'C:\\Users\\用户😀\\Desktop\\模型数据' }) };

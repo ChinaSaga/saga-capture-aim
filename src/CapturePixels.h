@@ -1,7 +1,7 @@
 #pragma once
 
+#include "SimdCapabilities.h"
 #include <immintrin.h>
-#include <intrin.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -25,13 +25,7 @@ inline bool wide_vectors_available() {
             char mode[2]{};
             if (getenv_s(&length, mode, sizeof(mode), "SAGA_CAPTURE_AVX512") == 0 && mode[0] == '0') return false;
         }
-        int regs[4]{};
-        __cpuid(regs, 0);
-        if (regs[0] < 7) return false;
-        __cpuidex(regs, 1, 0);
-        if ((regs[2] & (1 << 27)) == 0 || (_xgetbv(0) & 0xe6) != 0xe6) return false;
-        __cpuidex(regs, 7, 0);
-        return (static_cast<unsigned>(regs[1]) & 0x40010000u) == 0x40010000u; // AVX-512F + BW.
+        return simd::avx512().byteWord;
     }();
     return supported;
 }

@@ -1,7 +1,6 @@
 #include "StartupSession.h"
 #include "App.h"
 #include "Inference.h"
-#include "FrameWait.h"
 #include "UdpFrameAssembler.h"
 #include <limits>
 #include "RuntimeLog.h"
@@ -11,6 +10,12 @@
 
 #include <chrono>
 #include <opencv2/imgcodecs.hpp>
+
+static std::mutex g_captureStartLock;
+static std::once_flag g_captureStatisticsThread;
+// Start and completion each advance the generation under g_frameLock.
+// An odd generation means the local graph is changing.
+static std::atomic<unsigned long long> g_captureSourceGeneration{0};
 
 
 // ============================================================================
@@ -57,22 +62,38 @@ void frameThreadCapture()
     CaptureFrame snapshot;
     while (g.running.load())
     {
+        EnterCriticalSection(&g_frameLock);
+        const auto generation = g_captureSourceGeneration.load(std::memory_order_relaxed);
+        const bool local = g.captureRunning && !(generation & 1u);
+        LeaveCriticalSection(&g_frameLock);
+        if (!local) {
+            timer.start();
+            count = 0;
+            sleepMs(20);
+            continue;
+        }
         if (captureAcquire(snapshot, sequence, 50))
         {
             // Preview and training screenshots acquire their own short-lived
             // leases only when needed. Publishing statistics needs no pixels.
             snapshot = {};
             EnterCriticalSection(&g_frameLock);
-            ++g_frameSeq;
-            g_lastFrameTime = nowMs();
+            const bool current = g.captureRunning && generation == g_captureSourceGeneration.load(std::memory_order_relaxed);
+            if (current) {
+                ++g_frameSeq;
+                g_lastFrameTime = nowMs();
+                ++count;
+            }
             LeaveCriticalSection(&g_frameLock);
-            WakeAllConditionVariable(&g_publishedFrameReady);
-            ++count;
+            if (current) WakeAllConditionVariable(&g_publishedFrameReady);
         }
         const double elapsed = timer.ms();
         if (elapsed >= 1000.0)
         {
-            g.frameFps = (int)std::round(count * 1000.0 / elapsed);
+            EnterCriticalSection(&g_frameLock);
+            if (g.captureRunning && generation == g_captureSourceGeneration.load(std::memory_order_relaxed))
+                g.frameFps = (int)std::round(count * 1000.0 / elapsed);
+            LeaveCriticalSection(&g_frameLock);
             timer.start();
             count = 0;
         }
@@ -111,6 +132,7 @@ void frameThreadUdp()
     RunTimer t;
     t.start();
     int count = 0;
+    unsigned long long sourceGeneration = 0;
 
     while (g.running.load())
     {
@@ -123,23 +145,35 @@ void frameThreadUdp()
             assembler.reset();
             continue;
         }
-        // A late UDP stream must not overwrite local capture dimensions/statistics.
-        if (g.captureRunning) { assembler.reset(); continue; }
+        // Ignore packets without contending with publishers. Recheck the
+        // generation under their lock when a complete UDP frame is ready.
+        const auto generation = g_captureSourceGeneration.load(std::memory_order_acquire);
+        if ((generation & 1u) || g.captureRunning) continue;
+        if (generation != sourceGeneration) {
+            assembler.reset();
+            t.start(); count = 0;
+            sourceGeneration = generation;
+        }
         const std::uint64_t peer = (std::uint64_t(from.sin_addr.s_addr) << 16) | from.sin_port;
         if (assembler.push(buf.data(), static_cast<size_t>(len), peer, GetTickCount64(), acc)) {
-            const int width = imageWidth(acc);
+            const int width = count == 99 ? imageWidth(acc) : 0;
             EnterCriticalSection(&g_frameLock);
+            if (g.captureRunning || generation != g_captureSourceGeneration.load(std::memory_order_relaxed)) {
+                LeaveCriticalSection(&g_frameLock);
+                assembler.reset();
+                continue;
+            }
             g_frame.swap(acc);
             ++g_frameSeq;
             g_lastFrameTime = nowMs();
-            LeaveCriticalSection(&g_frameLock);
-            WakeAllConditionVariable(&g_publishedFrameReady);
             if (++count >= 100) {
                 if (width > 0 && !g.adaptiveCapture && !g.fullScreenSearch) { g.imgSize = width; g.imgWidth = width; }
                 const double ms = t.ms();
                 if (ms > 0) g.frameFps = (int)std::round(100000.0 / ms);
                 t.start(); count = 0;
             }
+            LeaveCriticalSection(&g_frameLock);
+            WakeAllConditionVariable(&g_publishedFrameReady);
         }
     }
 
@@ -151,12 +185,9 @@ void frameThreadUdp()
 //  接口_开始采集
 //  成功后启动采集线程，并保存到 配置保存.ini 的采集恢复段。
 // ============================================================================
-// 上一次成功启动采集的参数：切换「中心识别范围」时原样重启用（裁剪尺寸换掉）
-static std::string g_lastDev, g_lastCodec;
-static int  g_lastW = 0, g_lastH = 0, g_lastFps = 0;
-
 bool startCapture(const char* dev, int w, int h, const char* codec, int fps)
 {
+    std::lock_guard<std::mutex> startLock(g_captureStartLock);
     saga::set_capture_log([](const char* text) { runtime_log::write("[capture] %s", text); });
     std::string name = dev ? dev : "";
     std::string cc = codec ? codec : "";
@@ -166,105 +197,130 @@ bool startCapture(const char* dev, int w, int h, const char* codec, int fps)
 
     if (name.empty() || cc.empty() || w <= 0 || h <= 0 || fps <= 0) return false;
 
+    int captureSize = g.imgSize;
     if (adaptive) {
         const int largest = adaptive_capture::largestSize(model_files::groupSizes(g.modelDirectory() / modelName, g.engine.load()));
         if (largest) {
-            g.imgSize = largest;
+            captureSize = largest;
         }
-    } else g.imgSize = g.fullScreenSearch ? 640 : g.manualCropSize.load();
-    g.imgWidth = g.imgSize.load();
+    } else captureSize = g.fullScreenSearch ? 640 : g.manualCropSize.load();
     // 引擎（原 Saga.dll）以 UTF-8 匹配设备名，所以设备名回传前要 ansiToUtf8。
     // setcjk_ex 现在自行配平 COM 初始化，并会对设备枚举失败返回错误文本。
     std::string nameUtf8 = ansiToUtf8(name);
     std::string res;
-    runtime_log::write("[capture] 请求启动：设备=%s，%dx%d@%d，编码=%s，裁剪=%d", name.c_str(), w, h, fps, cc.c_str(), (int)g.imgSize);
-    sagaSetCapture(nameUtf8.c_str(), w, h, cc.c_str(), fps, g.imgSize, res);
+    runtime_log::write("[capture] 请求启动：设备=%s，%dx%d@%d，编码=%s，裁剪=%d", name.c_str(), w, h, fps, cc.c_str(), captureSize);
+    EnterCriticalSection(&g_frameLock);
+    g_captureSourceGeneration.fetch_add(1, std::memory_order_release);
+    LeaveCriticalSection(&g_frameLock);
+    auto publishState = [&](bool ok) {
+        const bool active = ok || captureIsRunning();
+        EnterCriticalSection(&g_frameLock);
+        g.captureRunning = active;
+        if (ok || !active) {
+            g_frame.clear();
+            g.frameFps = 0;
+            g_lastFrameTime = 0;
+            ++g_frameSeq;
+        }
+        if (ok) { g.imgSize = captureSize; g.imgWidth = captureSize; }
+        g_captureSourceGeneration.fetch_add(1, std::memory_order_release);
+        LeaveCriticalSection(&g_frameLock);
+        WakeAllConditionVariable(&g_publishedFrameReady);
+    };
+    try {
+        sagaSetCapture(nameUtf8.c_str(), w, h, cc.c_str(), fps, captureSize, res);
+    } catch (...) {
+        publishState(false);
+        throw;
+    }
+    publishState(res == "成功");
     runtime_log::write("[capture] 初始化返回：%s", res.c_str());
     // 引擎源码现在与本文件用同一套字符集（执行字符集 GBK）编译，返回值与字面量都是 GBK，
     // 直接比字面量即可（原来引擎是 DLL、用 /utf-8 编，返回值是 UTF-8，所以要 ansiToUtf8("成功")）。
     if (res != "成功") return false;
 
     g.noConvert = true;
-    if (!g.captureRunning.exchange(true))
-    {
+    std::call_once(g_captureStatisticsThread, [] {
         std::thread(frameThreadCapture).detach();
-    }
+    });
 
     if (!startup_session::save(ini, {name, cc, w, h, fps}, g.manualCropSize.load()))
         runtime_log::write("[capture] 无法保存启动恢复状态，错误=%lu", GetLastError());
 
-    // 记住这次成功启动的参数，供「切换中心识别范围」时按新裁剪尺寸原样重启
-    g_lastDev = name;
-    g_lastCodec = cc;
-    g_lastW = w;
-    g_lastH = h;
-    g_lastFps = fps;
     return true;
 }
 
 // ----------------------------------------------------------------------------
 //  切换「中心识别范围」（组合框_视频大小）
-//  易语言原版在采集中直接忽略（集_死循环 ＝ 真 保护），只能靠再点一次「开始采集」；
-//  这里改成立即生效：暂停推理 → 用新裁剪尺寸重建采集图 → 等新画面 → 恢复推理，
-//  这样采集画面与识别范围一起对上（引擎内部 stop + 重建，裁剪尺寸随 configure 生效）。
+//  暂停推理，热切换裁剪，确认新尺寸的实际采集帧后保存并提交范围。
 // ----------------------------------------------------------------------------
-static long long frameSequence()
-{
-    EnterCriticalSection(&g_frameLock);
-    const long long seq = g_frameSeq;
-    LeaveCriticalSection(&g_frameLock);
-    return seq;
-}
-
-static bool waitFrameAfter(long long sequenceBefore, int timeoutMs)
-{
-    EnterCriticalSection(&g_frameLock);
-    const bool arrived = waitForFrameSequence(g_publishedFrameReady, g_frameLock,
-        g_frameSeq, sequenceBefore, static_cast<DWORD>(timeoutMs));
-    LeaveCriticalSection(&g_frameLock);
-    return arrived;
-}
-
 bool applyCropSize(int size)
 {
+    std::lock_guard<std::mutex> startLock(g_captureStartLock);
+    std::unique_lock<std::mutex> selection(g.modelMutex);
     if (g.adaptiveCapture || g.fullScreenSearch) return false;
     if (size < 160 || size > 640) return false;
-    if (size == g.imgSize) { g.manualCropSize = size; return true; }
-
-    // 没在采集中（或还没有可用的采集参数）：只改数值，不用重建
-    if (!g.captureRunning.load() || g_lastDev.empty())
-    {
-        g.imgSize = size;
-        g.imgWidth = size;
-        g.manualCropSize = size;
-        return true;
-    }
+    if (size == g.imgSize && size == g.manualCropSize) return true;
 
     const int previous = g.imgSize;
-    const int previousManual = g.manualCropSize;
-
-    // 1) 先暂停推理：重启期间不要把旧裁剪的画面配着新宽高去推理
-    //    （inferPause 同时清掉画框与移动意图，避免旧坐标继续留在画面上）
+    const int previousWidth = g.imgWidth;
+    const bool local = g.captureRunning;
+    const auto model = g.modelName;
+    const int engine = g.engine;
+    struct CropTransition {
+        bool paused, restoreCrop;
+        int width, height;
+        ~CropTransition() {
+            if (restoreCrop && !captureSetRegion(width, height))
+                runtime_log::write("[capture] 手动范围切换失败且无法恢复裁剪：%dx%d", width, height);
+            inferPause(paused);
+        }
+    } transition{g.inferPaused.load(), false, previousWidth, previous};
     inferPause(true);
-
-    // 2) 用新裁剪尺寸重建采集图（引擎内部 stop + 重建，裁剪随 configure 一起生效）
-    g.imgSize = size;
-    g.manualCropSize = size;
-    bool ok = startCapture(g_lastDev.c_str(), g_lastW, g_lastH, g_lastCodec.c_str(), g_lastFps);
-    if (!ok)
-    {
-        // 建图失败：退回原尺寸再建一次，至少把画面救回来
-        g.imgSize = previous;
-        g.manualCropSize = previousManual;
-        startCapture(g_lastDev.c_str(), g_lastW, g_lastH, g_lastCodec.c_str(), g_lastFps);
-        inferPause(false);
+    const auto epoch = g.inferenceEpoch.load();
+    bool ready = !local;
+    if (local) {
+        CaptureFrame frame;
+        unsigned long long sequence = 0;
+        captureAcquire(frame, sequence, 0);
+        frame = {};
+        if (!captureSetCrop(size)) {
+            runtime_log::write("[capture] 采集源拒绝手动裁剪：%dx%d", size, size);
+            return false;
+        }
+        transition.restoreCrop = true;
+        selection.unlock();
+        const auto deadline = GetTickCount64() + 2000;
+        while (g.running && g.inferenceEpoch == epoch && GetTickCount64() < deadline) {
+            if (captureAcquire(frame, sequence, 50) && frame.width == size && frame.height == size) {
+                ready = true;
+                break;
+            }
+            frame = {};
+        }
+        frame = {};
+        selection.lock();
+    }
+    const bool current = (!local || g.running) && g.modelName == model && g.engine == engine && g.inferenceEpoch == epoch &&
+        !g.adaptiveCapture && !g.fullScreenSearch;
+    const auto ini = g.runDir / L"配置保存.ini";
+    if (!current) {
+        runtime_log::write("[capture] 手动裁剪已取消：模型、模式或运行状态已改变，目标=%d", size);
         return false;
     }
-
-    // 3) 等采集线程收到重建后的帧再放开推理。
-    //    序号在这里才取：重建成功后引擎里已经是新裁剪的帧，之后任何一次拷贝都必定是新画面
-    waitFrameAfter(frameSequence(), 2000);
-    inferPause(false);
+    if (!ready) {
+        runtime_log::write("[capture] 等待新裁剪帧超时：目标=%dx%d，等待上限=2000ms", size, size);
+        return false;
+    }
+    if (!file_paths::writeProfile("默认", "组合框_视频大小",
+            std::to_string((size - 160) / 32).c_str(), ini.c_str())) {
+        runtime_log::write("[capture] 无法保存手动裁剪：目标=%d，错误=%lu", size, GetLastError());
+        return false;
+    }
+    g.imgSize = size;
+    g.imgWidth = size;
+    g.manualCropSize = size;
+    transition.restoreCrop = false;
     return true;
 }
 
@@ -312,12 +368,16 @@ void frameThreadShotSave()
     long long udpSequence = -1;
     std::vector<unsigned char> local, jpeg;
     screenshot::Writer writer;
+    RuntimeSettingsStore::Reader settings(g.settings);
     while (g.running.load())
     {
+        if (!settings.get().autoShot) {
+            if (!g.settings.waitUntilEnabled(&RuntimeSettings::autoShot)) return;
+            continue;
+        }
         long long now = nowMs();
-        g_nowMs = now;
 
-        if (g.settings.snapshot().autoShot && g.aimKeyDown.load())
+        if (g.aimKeyDown.load())
         {
             if (now - g.lastDetectTime < 125 && now - g_lastFrameTime < 125 && now - lastWrite > 80)
             {

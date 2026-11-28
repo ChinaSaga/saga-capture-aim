@@ -5,7 +5,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const html = fs.readFileSync(path.join(__dirname, '../web/圣人视觉识别系统.html'), 'utf8');
 const fixture = {
-    目前阵容: 0, 置信度: .55, 准星精度: .2, 交并比: .25, 锁定范围: 256, 中心点范围: 50,
+    目前阵容: 0, 置信度: .55, 交并比: .25, 锁定范围: 256, 中心点范围: 50,
     锁定频率: 100, 延时频率: 200, 移动延时: 5, 自瞄主键: 2, 自瞄副键: 0, 自瞄副键2: 0, 自瞄副键3: 0,
     优先锁定: 1, 其次锁定: 2, 再次锁定: 3, 优先锁定位置: 50, 其次锁定位置: 50, 再次锁定位置: 50,
     准星类别: 0, 移动系数: .618, 开镜时间: 350, 准星扳机: false, 中心扳机: false, 扳机范围: .66,
@@ -42,6 +42,10 @@ async function open(config) {
     let page = await open(fixture);
     const {dom, posts, get, switchTo, edit} = page;
     assert.equal(posts.length, 0, 'Opening the editor must not write settings');
+    assert.equal(get('准星精度'), null);
+    assert.equal(get('实际识别精度'), null);
+    edit('置信度', '40', 'input');
+    assert.equal(posts.pop(), '置信度|0.4', 'Web sends only the unchanged base value');
     assert.equal(get('tabPID移动'), null);
     assert.equal(get('Kp'), null);
     assert.equal(get('Ki'), null);

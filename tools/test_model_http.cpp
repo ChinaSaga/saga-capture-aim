@@ -13,7 +13,8 @@
 AppState g;
 std::atomic<long long> g_lastFrameTime{0};
 long long nowMs() { return GetTickCount64(); }
-void makcuState(int, bool& state) { state=false; }
+static std::atomic<unsigned> buttonReads{0};
+void makcuState(int key, bool& state) { ++buttonReads; state = (key % 2 == 0); }
 std::string ansiToUtf8(const std::string& text) { return file_paths::narrow(file_paths::wide(text),CP_UTF8); }
 std::string utf8ToAnsi(const std::string& text) { return file_paths::narrow(file_paths::wide(text,CP_UTF8)); }
 bool fileExists(const std::filesystem::path& path) { return file_io::exists(path); }
@@ -116,6 +117,20 @@ int main() {
         for(const auto name:{L"同时存在.param",L"同时存在.bin",L"同时存在.onnx",L"同时存在.trt"}) std::ofstream(modelDirectory/name).put('x');
         const auto allFormats="{\"name\":\""+model_files::utf8(L"同时存在")+"\",\"engines\":[1,2,3]}";
         require(request("/model-catalog.json").find(allFormats)!=std::string::npos,"Same model must expose all three engines through HTTP");
+        configInit(); configSyncAll(false);
+        require(request("/api", ansiToUtf8("模型名称|同时存在")).starts_with("HTTP/1.1 201 "), "Cannot select shared model");
+        for (int engine : {2, 3, 1, 3, 2}) {
+            const auto value = std::to_string(engine);
+            require(request("/api", ansiToUtf8("推理引擎|" + value)).starts_with("HTTP/1.1 201 "),
+                "Cannot switch engine for shared model");
+            require(readFileAll(g.cfgPath).find(ansiToUtf8("推理引擎=" + value + "\r\n")) != std::string::npos,
+                "Engine selection was not persisted");
+            configInit(); configSyncAll(false);
+            require(g.engine == engine && g.selectedModelName() == "同时存在" &&
+                request("/config.js").find(ansiToUtf8("\"推理引擎\":" + value)) != std::string::npos &&
+                request("/model-catalog.json").find(allFormats) != std::string::npos,
+                "Reload lost the selected model, engine, or one of its three options");
+        }
         std::filesystem::remove(modelDirectory/L"同时存在.bin");
         const auto withoutNcnn="{\"name\":\""+model_files::utf8(L"同时存在")+"\",\"engines\":[2,3]}";
         require(request("/model-catalog.json").find(withoutNcnn)!=std::string::npos,"Catalog HTTP must reflect deleted model files");
@@ -132,7 +147,16 @@ int main() {
         require(request("/index.html").find(page)!=std::string::npos,"Existing index page route broken");
         g_webConfig["推理引擎"]="3";
         require(request("/config.js?ignored=1").find("application/javascript; charset=utf-8")!=std::string::npos,"Existing config script route broken");
-        require(request("/api").find("HTTP/1.1 201 ")==0,"Existing API read route broken");
+        const auto beforePoll = buttonReads.load();
+        const auto poll = request("/api");
+        require(poll.starts_with("HTTP/1.1 201 ") && buttonReads == beforePoll + 6 &&
+            poll.find(ansiToUtf8("热键1:假   热键2:真   热键3:假   热键4:真   热键5:假   热键6:真")) != std::string::npos,
+            "Status must read six buttons once and preserve their exact display text");
+        const auto configList = request("/api", ansiToUtf8("获取所有配置名|0"));
+        require(configList.find(ansiToUtf8("\"配置列表\":")) != std::string::npos && buttonReads == beforePoll + 12,
+            "Configuration list must carry a single status snapshot");
+        require(request("/api", ansiToUtf8("未知请求|x")).starts_with("HTTP/1.1 400 ") &&
+            buttonReads == beforePoll + 12, "Rejected request read button state");
         require(request("/api",ansiToUtf8("推理引擎|3")).find("HTTP/1.1 201 ")==0 && g.engine==3,"Engine 3 POST/config publication broken");
         // Migrate a legacy file and round-trip all profile fields through real HTTP/config IO.
         writeFileAll(g.cfgPath, ansiToUtf8("优先锁定=1\n其次锁定=2\n再次锁定=3\n优先锁定位置=55\n其次锁定位置=25\n再次锁定位置=35\n锁定范围=320\n中心点范围=40\n框内移动=true\n吸附常驻=false\n自瞄主键=2\n"));
@@ -270,6 +294,27 @@ int main() {
             require(request("/api").find(expected)!=std::string::npos,
                 "Model status must reach the browser as valid UTF-8");
         }
+        request("/api",ansiToUtf8("置信度|0.5"));
+        const auto beforeStatusWrites=fileWrites;
+        const auto confidenceStatus=request("/api");
+        require(confidenceStatus.find(ansiToUtf8("实际识别精度"))==std::string::npos &&
+            confidenceStatus.find(ansiToUtf8("精度自动补偿"))==std::string::npos,
+            "Internal ratios must not be exposed to the webpage");
+        require(fileWrites==beforeStatusWrites && g.settings.snapshot().conf==.5f && hashGet("置信度")=="0.5",
+            "Status polling must not overwrite configured base confidence");
+        hashSet("准星精度","0.2");configSyncAll(true);
+        require(!g_hash.contains("准星精度") && !g_webConfig.contains("准星精度") &&
+            readFileAll(g.cfgPath).find(ansiToUtf8("准星精度"))==std::string::npos,
+            "Legacy crosshair confidence must be removed");
+        require(request("/config.js").find(ansiToUtf8("准星精度"))==std::string::npos,
+            "Crosshair confidence must not be exported to the page");
+        require(request("/api",ansiToUtf8("准星精度|0.1")).starts_with("HTTP/1.1 400 "),
+            "An old page must not change fixed crosshair confidence");
+        writeFileAll(g.runDir/L"配置保存"/L"旧准星.js",ansiToUtf8("置信度=0.4\n准星精度=0.9\n"));
+        require(request("/api",ansiToUtf8("导入配置|旧准星")).starts_with("HTTP/1.1 201 ") &&
+            g.settings.snapshot().conf==.4f && !g_webConfig.contains("准星精度") &&
+            readFileAll(g.cfgPath).find(ansiToUtf8("准星精度"))==std::string::npos,
+            "Preset import must preserve base confidence and discard old crosshair values");
         const std::string largePage = page + std::string(512 * 1024, ' ');
         writeFileAll(g.runDir/L"圣人视觉识别系统.html", largePage);
         const auto largeResponse = request("/");

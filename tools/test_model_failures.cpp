@@ -3,6 +3,7 @@
 #include <cassert>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #pragma comment(lib,"user32.lib")
 AppState g;
@@ -114,6 +115,24 @@ int main() {
         warmFails=true;run(engine,"failed-group");warmFails=false;
         assert(dialogs==1 && creates==1 && warmups==1 && acquires==0 && g.modelStatus==model_status::State::Failed);
     }
+    using namespace std::chrono_literals;
+    g.engine = 1; g.modelName.clear(); g.running = true; idleTicks = dialogs = 0;
+    auto inactive = std::async(std::launch::async, [] { aimThread(2); });
+    assert(inactive.wait_for(30ms) == std::future_status::timeout);
+    {
+        std::lock_guard lock(g.modelMutex);
+        g.engine = 2;
+    }
+    g.engineChanged.notify_all();
+    assert(inactive.wait_for(2s) == std::future_status::ready);
+    inactive.get();
+    assert(idleTicks == 3 && dialogs == 1);
+    g.running = true;
+    auto shuttingDown = std::async(std::launch::async, [] { aimThread(3); });
+    assert(shuttingDown.wait_for(30ms) == std::future_status::timeout);
+    g.stopWorkers();
+    assert(shuttingDown.wait_for(2s) == std::future_status::ready);
+    shuttingDown.get();
     std::filesystem::remove_all(dir);
     std::cout<<"PASS missing/empty models before first frame, one notice on cancel, exact paths, repair+retry, load/warm/runtime failures in all engines\n";
 }

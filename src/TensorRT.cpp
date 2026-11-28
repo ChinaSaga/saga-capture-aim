@@ -2,6 +2,7 @@
 #include "FilePaths.h"
 #include "Inference.h"
 #include "TrtRuntime.h"
+#include "TrtPackedInput.h"
 #include "preprocessing.hpp"
 #include "nms.hpp"
 #include "YoloScores.h"
@@ -53,9 +54,20 @@ public:
     void* gpuInput = nullptr; void* gpuOutput = nullptr;
     void* cpuInput = nullptr; void* cpuOutput = nullptr;
     cudaStream_t stream = nullptr;
-    cudaGraph_t graph = nullptr;
+    struct Graph {
+        cudaGraph_t captured = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        bool attempted = false;
+        void destroy(trt::RuntimeLibrary& api) {
+            if (executable) api.cudaGraphExecDestroy(executable);
+            if (captured) api.cudaGraphDestroy(captured);
+            executable = nullptr; captured = nullptr;
+        }
+    } hostGraph, packedGraph;
+    trt::PackedInput packedInput;
+    bool usePacked = false;
+    // Active graph is exposed by the existing diagnostic benchmarks.
     cudaGraphExec_t graphExec = nullptr;
-    bool graphAttempted = false;
     cudaEvent_t completion = nullptr;
     cudaEvent_t profileStart = nullptr, profileEnd = nullptr;
     TrtTiming timing;
@@ -103,7 +115,6 @@ public:
     cv::Size shape;
     int features = 0, candidates = 0;
     yolos::preprocessing::InferenceBuffer preprocessing;
-    std::vector<float> decoded;
     std::vector<yolos::BoundingBox> boxes;
     std::vector<float> scores;
     std::vector<int> labels, indices;
@@ -112,8 +123,9 @@ public:
     ~Detector() {
         auto& api = trt::library();
         if (stream) api.cudaStreamSynchronize(stream);
-        if (graphExec) api.cudaGraphExecDestroy(graphExec);
-        if (graph) api.cudaGraphDestroy(graph);
+        hostGraph.destroy(api);
+        packedGraph.destroy(api);
+        packedInput.reset();
         if (completion) api.cudaEventDestroy(completion);
         if (profileStart) api.cudaEventDestroy(profileStart);
         if (profileEnd) api.cudaEventDestroy(profileEnd);
@@ -168,10 +180,14 @@ public:
         trt::checkCuda(api.cudaHostAlloc(&cpuOutput, outputBytes, cudaHostAllocDefault), "Allocate pinned output buffer");
         trt::checkCuda(api.cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "Create inference stream");
         if (!context->setTensorAddress(inName.c_str(), gpuInput) || !context->setTensorAddress(outName.c_str(), gpuOutput)) throw std::runtime_error("Cannot bind persistent TensorRT buffers");
-        if (outputType == nvinfer1::DataType::kHALF) decoded.resize(outputCount);
         boxes.reserve(256); scores.reserve(256); labels.reserve(256); indices.reserve(99);
         char graphSetting[16]{};
-        graphAttempted = GetEnvironmentVariableA("SAGA_TRT_CUDA_GRAPH", graphSetting, sizeof(graphSetting)) && !strcmp(graphSetting, "0");
+        hostGraph.attempted = packedGraph.attempted =
+            GetEnvironmentVariableA("SAGA_TRT_CUDA_GRAPH", graphSetting, sizeof(graphSetting)) && !strcmp(graphSetting, "0");
+        char packedSetting[16]{};
+        const bool packedDisabled = GetEnvironmentVariableA("SAGA_TRT_PACKED_INPUT", packedSetting, sizeof(packedSetting)) && !strcmp(packedSetting, "0");
+        if (!packedDisabled && inputType == nvinfer1::DataType::kHALF && shape == cv::Size(640, 640))
+            packedInput.initialize(inputCount);
         char blockingSetting[16]{};
         blockingSync = GetEnvironmentVariableA("SAGA_TRT_BLOCKING_SYNC", blockingSetting, sizeof(blockingSetting)) && !strcmp(blockingSetting, "1");
         // Default event synchronization spins for short, latency-sensitive
@@ -186,27 +202,27 @@ public:
     }
     void enqueueCopies() {
         auto& api = trt::library();
-        trt::checkCuda(api.cudaMemcpyAsync(gpuInput, cpuInput, inputBytes, cudaMemcpyHostToDevice, stream), "Upload YOLO input");
+        if (usePacked) packedInput.enqueue(cpuInput, gpuInput, inputCount, stream);
+        else trt::checkCuda(api.cudaMemcpyAsync(gpuInput, cpuInput, inputBytes, cudaMemcpyHostToDevice, stream), "Upload YOLO input");
         if (!context->enqueueV3(stream)) throw std::runtime_error("TensorRT inference failed: " + logger.error());
         trt::checkCuda(api.cudaMemcpyAsync(cpuOutput, gpuOutput, outputBytes, cudaMemcpyDeviceToHost, stream), "Read YOLO output");
     }
-    void captureGraph() {
-        graphAttempted = true;
+    void captureGraph(Graph& state) {
+        state.attempted = true;
         auto& api = trt::library();
         bool capturing = false;
         try {
             trt::checkCuda(api.cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "Begin CUDA graph capture");
             capturing = true;
             enqueueCopies();
-            const auto ended = api.cudaStreamEndCapture(stream, &graph); capturing = false;
+            const auto ended = api.cudaStreamEndCapture(stream, &state.captured); capturing = false;
             trt::checkCuda(ended, "End CUDA graph capture");
-            trt::checkCuda(api.cudaGraphInstantiate(&graphExec, graph, 0), "Instantiate CUDA graph");
+            trt::checkCuda(api.cudaGraphInstantiate(&state.executable, state.captured, 0), "Instantiate CUDA graph");
         } catch (const std::exception& e) {
             // The first ordinary inference already succeeded. Unsupported capture
             // falls back to ordinary enqueue; future inference errors still throw.
             if (capturing) { cudaGraph_t abandoned = nullptr; api.cudaStreamEndCapture(stream, &abandoned); if (abandoned) api.cudaGraphDestroy(abandoned); }
-            if (graphExec) { api.cudaGraphExecDestroy(graphExec); graphExec = nullptr; }
-            if (graph) { api.cudaGraphDestroy(graph); graph = nullptr; }
+            state.destroy(api);
             const std::string warning = std::string("TensorRT CUDA graph unavailable; ordinary inference retained: ") + e.what() + "\n";
             OutputDebugStringA(warning.c_str());
         }
@@ -218,7 +234,19 @@ public:
         cv::Size actual;
         // Normalize directly into pinned input. FP16 uses the same FP32
         // multiply then round-to-nearest conversion, without a full scratch tensor.
-        if (inputType == nvinfer1::DataType::kFLOAT)
+        usePacked = packedInput.available() && image.type() == CV_8UC3 && image.size() == shape;
+        Graph& activeGraph = usePacked ? packedGraph : hostGraph;
+        if (usePacked) {
+            // Reuse pinned input storage. The next letterbox must refill padding
+            // because these BGR bytes overwrite the host-side planar tensor.
+            preprocessing.lastBlob = nullptr;
+            if (image.isContinuous()) std::memcpy(cpuInput, image.data, inputCount);
+            else {
+                const size_t rowBytes = size_t(shape.width) * 3;
+                for (int y = 0; y < shape.height; ++y)
+                    std::memcpy(static_cast<unsigned char*>(cpuInput) + rowBytes * y, image.ptr(y), rowBytes);
+            }
+        } else if (inputType == nvinfer1::DataType::kFLOAT)
             yolos::preprocessing::letterBoxToBlob(image, preprocessing, 3, shape, actual, false,
                 std::span<float>(static_cast<float*>(cpuInput), inputCount));
         else
@@ -227,7 +255,7 @@ public:
         auto& api = trt::library();
         const auto t1 = profiling ? Clock::now() : Clock::time_point{};
         if (profiling) trt::checkCuda(api.cudaEventRecord(profileStart, stream), "Record profiling start");
-        if (graphExec) trt::checkCuda(api.cudaGraphLaunch(graphExec, stream), "Launch YOLO CUDA graph");
+        if (activeGraph.executable) trt::checkCuda(api.cudaGraphLaunch(activeGraph.executable, stream), "Launch YOLO CUDA graph");
         else enqueueCopies();
         if (profiling) trt::checkCuda(api.cudaEventRecord(profileEnd, stream), "Record profiling end");
         const auto t2 = profiling ? Clock::now() : Clock::time_point{};
@@ -238,15 +266,11 @@ public:
             trt::checkCuda(api.cudaEventSynchronize(completion), "Wait for YOLO completion");
         } else trt::checkCuda(api.cudaStreamSynchronize(stream), "Wait for YOLO inference");
         const auto t3 = profiling ? Clock::now() : Clock::time_point{};
-        if (!graphAttempted) captureGraph();
-        const float* values = static_cast<const float*>(cpuOutput);
-        if (outputType == nvinfer1::DataType::kHALF) { const auto p = static_cast<const unsigned short*>(cpuOutput); size_t i = 0;
-            for (; i + 8 <= outputCount; i += 8) _mm256_storeu_ps(decoded.data() + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i))));
-            for (; i < outputCount; ++i) decoded[i] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(p[i]))); values = decoded.data(); }
+        if (!activeGraph.attempted) captureGraph(activeGraph);
+        graphExec = activeGraph.executable;
         float scale, padX, padY; yolos::preprocessing::getScalePad(image.size(), shape, scale, padX, padY); const float inv = 1.f / scale;
         boxes.clear(); scores.clear(); labels.clear();
-        forEachYoloCandidate(values, candidates, features - 4, conf, [&](size_t d, float score, int label) {
-            const float cx = values[d], cy = values[candidates + d], w = values[2 * candidates + d], h = values[3 * candidates + d];
+        const auto append = [&](size_t, float score, int label, float cx, float cy, float w, float h) {
             if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) || !std::isfinite(h) || w <= 0 || h <= 0) return;
             const float x = (cx - w * .5f - padX) * inv, y = (cy - h * .5f - padY) * inv;
             // Bounds before integer conversion avoid undefined conversion of
@@ -256,7 +280,11 @@ public:
             box.x = std::clamp(int(x), 0, image.cols - 1); box.y = std::clamp(int(y), 0, image.rows - 1);
             box.width = std::clamp(int(w * inv), 1, image.cols - box.x); box.height = std::clamp(int(h * inv), 1, image.rows - box.y);
             boxes.push_back(box); scores.push_back(score); labels.push_back(label);
-        });
+        };
+        if (outputType == nvinfer1::DataType::kHALF)
+            forEachYoloBox(static_cast<const uint16_t*>(cpuOutput), candidates, features - 4, conf, append);
+        else
+            forEachYoloBox(static_cast<const float*>(cpuOutput), candidates, features - 4, conf, append);
         yolos::nms::NMSBoxesBatched(boxes, scores, labels, conf, iou, indices, nms, 99);
         int count = 0; for (int i : indices) { if (count == 99) break; const auto& box = boxes[i]; out[count++] = {float(box.x), float(box.y), float(box.width), float(box.height), labels[i], scores[i]}; }
         if (profiling) {

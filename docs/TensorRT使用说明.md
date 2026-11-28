@@ -59,6 +59,7 @@ TensorRT 模型与生成时的显卡和运行环境有关。换显卡、换电�
 |---|---|
 | SAGA_TRT_BLOCKING_SYNC=1 | 阻塞等待 GPU，以降低 CPU 活动；可能增加延迟 |
 | SAGA_TRT_CUDA_GRAPH=0 | 关闭 CUDA Graph，使用普通提交路径 |
+| SAGA_TRT_PACKED_INPUT=0 | 使用 CPU 完成输入归一化，便于与 GPU 预处理作同机对照 |
 | SAGA_TRT_POWER_PROFILE=0 | 关闭同适配器 D3D11 电源配置辅助设备 |
 | SAGA_TRT_PROFILE=1 | 开启阶段计时，主程序每 5 秒写性能摘要 |
 

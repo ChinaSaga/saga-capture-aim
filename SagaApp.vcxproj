@@ -167,17 +167,20 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\CapturePixels.h" />
+    <ClInclude Include="src\SimdCapabilities.h" />
     <ClInclude Include="src\Screenshot.h" />
     <ClInclude Include="src\FrameWait.h" />
     <ClInclude Include="src\App.h" />
     <ClInclude Include="src\AimProfiles.h" />
     <ClInclude Include="src\CoefficientMove.h" />
     <ClInclude Include="src\SpeedCompensation.h" />
+    <ClInclude Include="src\ConfidenceCalibration.h" />
     <ClInclude Include="src\TrajectorySteps.h" />
     <ClInclude Include="src\HumanTrajectory.h" />
     <ClInclude Include="src\HumanTrajectoryModel.h" />
     <ClInclude Include="src\Inference.h" />
     <ClInclude Include="src\TensorPixels.h" />
+    <ClInclude Include="src\TrtPackedInput.h" />
     <ClInclude Include="src\YoloScores.h" />
     <ClInclude Include="src\TrtRuntime.h" />
     <ClInclude Include="src\NcnnPostprocess.h" />

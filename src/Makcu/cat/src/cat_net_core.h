@@ -8,9 +8,9 @@
 #include <bitset>
 #include <cstdint>
 #include "aes_functions.h"
-#include <random>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include "input-event-codes.h"
 
 #define AES_BLOCK_SIZE 16
@@ -281,6 +281,9 @@ public:
      * @return 按下true 释放false
      */
     bool isMousePressed(uint16_t code);
+    uint64_t inputRevision() const { return input_revision.load(std::memory_order_acquire); }
+    void waitForInputChange(uint64_t revision, int timeoutMs);
+    void wakeInputWaiters();
 
     /**
      * 监测键盘按键某个键是否按下
@@ -329,6 +332,8 @@ private:
     bool is_init = false;
     std::atomic<bool> is_monitor{false};
     std::mutex state_mutex;
+    std::atomic<uint64_t> input_revision{0};
+    std::condition_variable input_changed;
     asio::io_context read_io_context;
     asio::ip::udp::socket read_socket;
     asio::ip::udp::endpoint server_endpoint;
@@ -441,16 +446,6 @@ private:
         }
 
         return enc_key;
-    }
-
-    static void generateRandomIV(unsigned char* iv, size_t size) {
-        std::random_device rd;
-        std::mt19937 generator(rd());
-        std::uniform_int_distribution<int> distribution(0, 255);
-
-        for (size_t i = 0; i < size; ++i) {
-            iv[i] = static_cast<unsigned char>(distribution(generator));
-        }
     }
 };
 

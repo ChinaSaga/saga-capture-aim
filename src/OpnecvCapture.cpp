@@ -353,7 +353,7 @@ public:
             // the first pixel row to 64 bytes (common crop widths keep it so).
             buffers_[i] = storage_[i].get() + 10;
             std::memset(buffers_[i], 0, size_);
-
+            slotLayout_[i] = 0;
         }
         switch (layout_.format) {
         case PixelFormat::Bgr24: kernel_ = convert<PixelFormat::Bgr24>; break;
@@ -391,12 +391,13 @@ public:
         BYTE* completed = buffers_[slot];
         writeHeader(completed);
         kernel_(*this, data, completed + 54);
-        // Odd crop widths leave 1-3 BMP padding bytes. A larger crop can reuse
-        // a slot written with another stride; never expose those old bytes.
+        // Converters write exactly the pixel bytes. Odd-width BMP padding
+        // only needs clearing when an unpinned slot first adopts this layout.
         const size_t pixelBytes = static_cast<size_t>(cropWidth_) * 3;
-        if (pixelBytes != stride_) {
+        if (pixelBytes != stride_ && slotLayout_[slot] != layoutGeneration_) {
             for (int y = 0; y < crop_; ++y)
                 std::memset(completed + 54 + y * stride_ + pixelBytes, 0, stride_ - pixelBytes);
+            slotLayout_[slot] = layoutGeneration_;
         }
         {
             Lock snapshot(g_snapshotLock);
@@ -452,6 +453,7 @@ private:
             rows_[y].luma = static_cast<size_t>(layout_.bottomUp ? height - 1 - logicalRow : logicalRow) * layout_.pitch;
             rows_[y].chroma = (static_cast<size_t>(height) + logicalRow / 2) * layout_.pitch;
         }
+        ++layoutGeneration_;
     }
     void writeHeader(BYTE* completed) const {
             BITMAPFILEHEADER file = {};
@@ -526,6 +528,7 @@ private:
     size_t stride_ = 0;
     int size_ = 0, crop_ = 0, cropWidth_ = 0, left_ = 0, width_ = 0, height_ = 0;
     bool unpairedFirst_ = false;
+    unsigned long long slotLayout_[kCaptureSlots] = {}, layoutGeneration_ = 0;
 };
 HRESULT set_format(IAMStreamConfig* config, int width, int height, const GUID& subtype, int fps) {
     int count = 0, bytes = 0;
@@ -592,7 +595,9 @@ public:
     }
     bool setCrop(int size) { return receiver_.setCrop(size); }
     int setRegion(int width, int height) { return receiver_.setRegion(width, height); }
+    bool running() const { return running_; }
     void stop() {
+        running_ = false;
         // Stop streaming before releasing the two frame buffers.
         if (control_) { captureLog("停止旧采集图"); control_->Stop(); }
         if (grabber_) grabber_->SetCallback(nullptr, 0);
@@ -661,9 +666,17 @@ public:
             }
             AM_MEDIA_TYPE connected = {};
             hr = grabber_->GetConnectedMediaType(&connected);
-            const bool valid = SUCCEEDED(hr) && receiver_.configure(connected, width, height, crop);
+            if (SUCCEEDED(hr)) {
+                try {
+                    if (!receiver_.configure(connected, width, height, crop)) hr = VFW_E_INVALIDMEDIATYPE;
+                } catch (const std::bad_alloc&) {
+                    // Shared ownership also allocates a control block. Keep
+                    // allocation failures on the normal graph cleanup path.
+                    hr = E_OUTOFMEMORY;
+                }
+            }
             free_media_type(connected);
-            if (!valid) { hr = VFW_E_INVALIDMEDIATYPE; break; }
+            if (FAILED(hr)) break;
             firstFrame_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!firstFrame_) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
             receiver_.set_event(firstFrame_);
@@ -682,6 +695,7 @@ public:
                 break;
             }
             captureLog("首帧已收到，采集启动成功");
+            running_ = true;
             return "成功";
         } while (false);
         captureLog(error_text(step, hr));
@@ -698,6 +712,7 @@ private:
     ComPtr<IMediaControl> control_;
     CO_MTA_USAGE_COOKIE mta_ = nullptr;
     HANDLE firstFrame_ = nullptr;
+    bool running_ = false;
 };
 
 CaptureSession g_capture;
@@ -807,6 +822,7 @@ const char* saga::setcjk_ex(const char* deviceName, int width, int height, const
 }
 
 bool captureSetCrop(int size) { return g_capture.setCrop(size); }
+bool captureIsRunning() { Lock lock(g_apiLock); return g_capture.running(); }
 int captureSetRegion(int width, int height) { return g_capture.setRegion(width, height); }
 
 bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned timeoutMs) {

@@ -779,17 +779,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                                 <span class="value-display" id="置信度显示">50</span>
                             </div>
                         </div>
-                        <!-- 准星精度 -->
-                        <div class="control-row">
-                            <div class="control-label multi-label">
-                                <div class="main-title">准星精度</div>
-                                <div class="sub-text">20就好别动</div>
-                            </div>
-                            <div class="slider-container">
-                                <input type="range" id="准星精度" min="10" max="100" value="20">
-                                <span class="value-display" id="准星精度显示">20</span>
-                            </div>
-                        </div>
                         <!-- 交并比 -->
                         <div class="control-row">
                             <div class="control-label multi-label">
@@ -3197,8 +3186,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
 
             document.getElementById('置信度').value = Math.round(置信度 * 100);
             document.getElementById('置信度显示').textContent = Math.round(置信度 * 100);
-            document.getElementById('准星精度').value = Math.round(准星精度 * 100);
-            document.getElementById('准星精度显示').textContent = Math.round(准星精度 * 100);
             document.getElementById('交并比').value = Math.round(交并比 * 100);
             document.getElementById('交并比显示').textContent = Math.round(交并比 * 100);
             document.getElementById('锁定范围').value = 锁定范围;
@@ -3436,7 +3423,7 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
         // Initialization only reads values: opening the page must not write configuration.
         function initPrecisionControls() {
             const milliseconds = new Set(['开镜时间', '开枪间隔', '锁定频率', '延时频率']);
-            const percentages = new Set(['置信度', '准星精度', '交并比', '优先锁定位置', '其次锁定位置', '再次锁定位置', '扳机范围']);
+            const percentages = new Set(['置信度', '交并比', '优先锁定位置', '其次锁定位置', '再次锁定位置', '扳机范围']);
             document.querySelectorAll('input[type="range"]').forEach(range => {
                 const row = range.closest('.control-row');
                 const label = row.querySelector('.control-label');
@@ -3539,10 +3526,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             document.getElementById('置信度').addEventListener('input', function() {
                 document.getElementById('置信度显示').textContent = this.value;
                 发送消息给服务器("置信度", this.value / 100);
-            });
-            document.getElementById('准星精度').addEventListener('input', function() {
-                document.getElementById('准星精度显示').textContent = this.value;
-                发送消息给服务器("准星精度", this.value / 100);
             });
             document.getElementById('交并比').addEventListener('input', function() {
                 document.getElementById('交并比显示').textContent = this.value;

@@ -830,6 +830,19 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                                 <p class="profile-note">X/Y 补偿与系数随热键分别保存，可按倍镜调整。</p>
                             </div>
                         </div>
+                        <div class="move-mode-panel" id="初次拉枪面板">
+                            <div class="mode-header"><span class="mode-label">初次拉枪</span><span class="profile-note">全局设置</span></div>
+                            <div class="mode-body">
+                                <div class="control-row">
+                                    <label class="control-label" for="初次拉枪次数">移动次数</label>
+                                    <div class="slider-container"><input type="range" id="初次拉枪次数" min="0" max="3" step="1" value="2"><span class="value-display" id="初次拉枪次数显示">2</span></div>
+                                </div>
+                                <div class="control-row">
+                                    <label class="control-label" for="初次拉枪倍率">移动倍率</label>
+                                    <div class="slider-container"><input type="range" id="初次拉枪倍率" min="1" max="4" step="1" value="3"><span class="value-display" id="初次拉枪倍率显示">3</span></div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </section>
 <section class="config-group target-card" id="panel-target" aria-labelledby="heading-target">
@@ -3045,6 +3058,7 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                 element.dispatchEvent(new Event('profilechange'));
             });
             document.getElementById('always-on-row').hidden = group !== 0;
+            document.getElementById('初次拉枪面板').hidden = group !== 0;
             document.getElementById('heading-target').textContent = '目标锁定' + (group + 1);
             document.getElementById('补偿配置组显示').textContent = '热键配置 ' + (group + 1);
             document.getElementById('hotkey-profile-content').setAttribute('aria-labelledby', 'hotkey-tab-' + (group + 1));
@@ -3241,6 +3255,18 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
 
             initSliders();
             initSpeedCompensation();
+            for (const key of ['初次拉枪次数', '初次拉枪倍率']) {
+                const input = document.getElementById(key);
+                const display = document.getElementById(key + '显示');
+                const saved = window[key];
+                if (typeof saved === 'number' && Number.isInteger(saved)) input.value = saved;
+                display.textContent = input.value;
+                input.addEventListener('input', () => {
+                    display.textContent = input.value;
+                    window[key] = Number(input.value);
+                    发送消息给服务器(key, window[key]);
+                });
+            }
             initPrecisionControls();
             初始化热键配置();
 

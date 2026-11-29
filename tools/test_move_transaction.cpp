@@ -72,10 +72,9 @@ int main() {
     InitializeCriticalSection(&g_moveLock); InitializeCriticalSection(&g_drawLock);
     auto settings = g.settings.snapshot(); settings.delayFreq = 0; settings.moveDelay = 1;
     g.settings.replace(settings); g.aimKeyDown = true;
-    g.boostMovesRemaining = 2;
     publish(); publishDuringMove = true; aimMoveOnce();
     assert(sent == 1 && g.moveDx == 30 && g.moveDy == 40);
-    assert(g.moveDispatchSequence==1 && g.boostMovesRemaining==1);
+    assert(g.moveDispatchSequence==1 && g.initialMovesConsumed==1);
     assert(g.moveDispatchedX==10 && g.moveDispatchedY==20);
     publishDuringMove = false; publish(); g_lastFrameTime = 0; aimMoveOnce();
     assert(sent == 1 && g.moveDx == 0);
@@ -84,14 +83,14 @@ int main() {
     publish(); inferPause(true); inferPause(false); aimMoveOnce(); assert(sent == 1);
     publish(); g.moveProfileToken = 0; aimMoveOnce(); assert(sent == 1);
     publish(); aimMoveOnce(); aimMoveOnce(); assert(sent == 2);
-    assert(g.moveDispatchSequence==2 && g.boostMovesRemaining==0); // Count only a valid nonzero trajectory.
+    assert(g.moveDispatchSequence==2 && g.initialMovesConsumed==2); // Count only a valid nonzero trajectory.
     assert(g.moveDispatchedX==20 && g.moveDispatchedY==40);
     settings.moveDelay = 5; settings.delayFreq = 200;
     g.settings.replace(settings); g.delayStarted = true;
     publish(); aimMoveOnce();
     assert(sent == 2 && g.moveDx == 10); // User-configured interval retains the latest frame.
     settings.delayFreq = 0; g.settings.replace(settings); aimMoveOnce();
-    assert(sent == 3 && lastTrajectorySteps == 5 && g.moveDispatchSequence == 3 && g.boostMovesRemaining == 0);
+    assert(sent == 3 && lastTrajectorySteps == 5 && g.moveDispatchSequence == 3 && g.initialMovesConsumed == 3);
     publish(); g.aimKeyDown = false; aimMoveOnce(); g.aimKeyDown = true;
     assert(sent == 3 && g.moveDx == 0);
     publish(); clearPendingMove(); aimMoveOnce(); // Empty detection retains no pending motion.

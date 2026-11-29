@@ -70,7 +70,7 @@ struct AppState
     std::atomic<std::uint64_t> inferenceEpoch{1};
     std::atomic<std::uint64_t> triggerEpoch{0};
     std::atomic<long long> resultFrameTime{0};
-    int boostMovesRemaining = 0; // Nonzero trajectories left at 3x for this target, under g_moveLock.
+    int initialMovesConsumed = 0; // Saturates at the maximum configurable count, under g_moveLock.
     std::uint64_t moveEpoch = 0; // Protected by g_moveLock.
     long long moveFrameTime = 0; // Protected by g_moveLock.
     std::atomic<std::uint64_t> moveProfileToken{0};

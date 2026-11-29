@@ -211,14 +211,14 @@ private:
 
 // Add AFTER the old radial cap: adding distance before that cap cannot speed up
 // far-target movement. Disabled compensation is bit-for-bit the original output.
-inline Point calculate(Point error,double factor,Point compensation,Point lead={},Point feed={},bool approaching=false) {
+inline Point calculate(Point error,double factor,Point compensation,Point lead={},Point feed={},int multiplier=1) {
     if (!coefficient_move::finite(lead.x) || !coefficient_move::finite(lead.y) ||
         !coefficient_move::finite(feed.x) || !coefficient_move::finite(feed.y)) return {};
-    const auto base=coefficient_move::calculate({error.x+lead.x,error.y+lead.y},factor,approaching);
+    const auto base=coefficient_move::calculate({error.x+lead.x,error.y+lead.y},factor,multiplier);
     if (!coefficient_move::finite(error.x) || !coefficient_move::finite(error.y)) return {};
     if (!coefficient_move::finite(factor) || factor<=0 ||
         !coefficient_move::finite(compensation.x) || !coefficient_move::finite(compensation.y)) return base;
-    const double gain=coefficient_move::effectiveFactor(factor,approaching);
+    const double gain=coefficient_move::effectiveFactor(factor,multiplier);
     return {std::round(base.x+compensation.x*gain+feed.x),std::round(base.y+compensation.y*gain+feed.y)};
 }
 }

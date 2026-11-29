@@ -270,6 +270,21 @@ static void testAcquisitionMovement() {
         replay(frames, {{0,5,30,0},{1,5,29,0},{2,5,9,0},{3,5,8,0},
                         {4,5,6,0},{5,5,3,0},{6,5,5,0}});
     }
+    const std::vector<FrameSpec> twoTargets{
+        target(0,32),target(5,32),target(10,32),target(15,32),
+        target(20,-32),target(25,-32),target(30,-32),target(35,-32)};
+    for (int count : {0,1,3}) for (int multiplier : {1,2,4}) {
+        settings.initialMoveCount = count;
+        settings.initialMoveMultiplier = multiplier;
+        std::vector<EmittedMove> expected;
+        for (int frame = 0; frame < 8; ++frame) {
+            const int normal = frame < 4 ? 8 : -8;
+            expected.push_back({frame,5,normal * (frame % 4 < count ? multiplier : 1),0});
+        }
+        replay(twoTargets, expected);
+    }
+    settings.initialMoveCount = 2;
+    settings.initialMoveMultiplier = 3;
     // The crosshair starts inside the box, crosses its center and sees a zero residual.
     replay({target(0,8),target(5,0),target(10,-8),target(15,-8),target(20,-8)},
            {{0,5,6,0},{2,5,-6,0},{3,5,-2,0},{4,5,-2,0}});

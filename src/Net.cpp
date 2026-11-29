@@ -218,6 +218,13 @@ void configSyncAll(bool save)
     for (int i = 0; i < 10; ++i) { snprintf(k, sizeof(k), "team2type%d", i); bufBool(k, settings.team2[i]); }
 
     bufInt("移动延时", settings.moveDelay);
+    const auto boundedInt = [&](const char* name, int& value, int fallback, int low, int high) {
+        hashSet(name, std::to_string(std::clamp(config_value::integer(hashGet(name), fallback), low, high)));
+        bufInt(name, value);
+    };
+    const RuntimeSettings defaults{};
+    boundedInt("初次拉枪次数", settings.initialMoveCount, defaults.initialMoveCount, 0, 3);
+    boundedInt("初次拉枪倍率", settings.initialMoveMultiplier, defaults.initialMoveMultiplier, 1, 4);
     bufFlt("置信度", settings.conf);
     bufFlt("交并比", settings.nms);
     bufFlt("扳机范围", settings.triggerRange);

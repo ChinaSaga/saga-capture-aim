@@ -76,6 +76,11 @@ int main() {
     store.stopWaiters();
     assert(stopped.wait_for(2s) == std::future_status::ready && !stopped.get());
     assert(config_value::integer("2147483648") == 0 && config_value::integer("42x") == 0);
+    const RuntimeSettings defaults{};
+    assert(defaults.initialMoveCount == 2 && defaults.initialMoveMultiplier == 3);
+    assert(config_value::integer("", defaults.initialMoveCount) == 2);
+    assert(config_value::integer("bad", defaults.initialMoveMultiplier) == 3);
+    assert(config_value::integer("0", defaults.initialMoveCount) == 0);
     for (const auto value : {"nan", "inf", "-inf", "1e999"}) assert(config_value::number(value) == 0);
     assert(config_value::number("0.618") == .618f);
     for (const auto name : {"../escape", "CON", "LPT1.txt", "x.", "x\ny", "a:b"}) assert(!config_value::leafName(name));

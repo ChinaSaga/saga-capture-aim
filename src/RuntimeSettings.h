@@ -9,6 +9,8 @@ struct RuntimeSettings {
     float conf = .55f, nms = .25f;
     int crossClass = 5;
     int moveDelay = 5;
+    int initialMoveCount = 2;
+    int initialMoveMultiplier = 3;
     float moveFactor = .618f; // Group 1 value, also used by the manual move test.
     int lockFreq = 100, delayFreq = 200;
     int crossBind[4]{}, triggerKey[4]{};

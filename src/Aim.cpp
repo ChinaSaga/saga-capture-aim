@@ -87,7 +87,7 @@ void aimMoveOnce()
     const float fx = valid ? (float)g.moveDx : 0.f;
     const float fy = valid ? (float)g.moveDy : 0.f;
     g.moveDx = g.moveDy = 0;
-    if ((fx != 0 || fy != 0) && g.boostMovesRemaining > 0) --g.boostMovesRemaining;
+    if ((fx != 0 || fy != 0) && g.initialMovesConsumed < 3) ++g.initialMovesConsumed;
     LeaveCriticalSection(&g_moveLock);
     if (fx == 0 && fy == 0) return;
 
@@ -873,15 +873,16 @@ void aimThread(int engineWanted)
                 error, lockMem, picked.sameTarget, observationTimeMs, measuredInferCost, dispatched, totals);
             // Serialize gain selection with consumption of the previous frame.
             EnterCriticalSection(&g_moveLock);
-            if (newTarget) g.boostMovesRemaining = 2;
+            if (newTarget) g.initialMovesConsumed = 0;
             if (inCenter && !motion.leading()) {
                 g.moveDx = g.moveDy = 0;
                 LeaveCriticalSection(&g_moveLock);
                 continue;
             }
 
+            const int multiplier = g.initialMovesConsumed < settings.initialMoveCount ? settings.initialMoveMultiplier : 1;
             const auto move = speed_compensation::calculate(error, profile.moveFactor, compensation,
-                motion.leadOffset(), motion.feedForward(), g.boostMovesRemaining > 0);
+                motion.leadOffset(), motion.feedForward(), multiplier);
             g.moveDx = static_cast<int>(move.x);
             g.moveDy = static_cast<int>(move.y);
             g.moveProfileToken = profileSnapshot.token;

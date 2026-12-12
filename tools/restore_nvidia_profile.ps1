@@ -5,4 +5,4 @@ foreach ($executable in @('圣人双机服务端.exe','InferenceBench.exe')) {
     & $profileTool remove $executable
     if ($LASTEXITCODE -ne 0) { throw "Profile restore failed: $executable" }
 }
-Write-Host 'Only the Saga test-created application profiles were removed. Restart the application to apply.'
+Write-Host 'Removed project-managed NVIDIA profiles. Set SAGA_GPU_MAX_PERFORMANCE=0 in the launching shell before restarting to keep the server from reapplying its profile.'

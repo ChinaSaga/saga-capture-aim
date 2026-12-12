@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const html = fs.readFileSync(path.join(__dirname, '../web/圣人视觉识别系统.html'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../web/圣人视觉调校台.html'), 'utf8');
 for (const block of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) new vm.Script(block[1]);
 for (const id of ['NCNN', 'ONNX', 'TensorRT']) {
     assert(new RegExp('<input[^>]*id="' + id + '"[^>]*disabled').test(html));

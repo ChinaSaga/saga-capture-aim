@@ -80,7 +80,7 @@ int main() {
         require(std::filesystem::create_directories(directory),"Long Unicode fixture directory failed");
         g.runDir=directory;g.cfgPath=directory/L"fixture.js";
         const std::string page="<!doctype html><title>fixture</title>";
-        writeFileAll(g.runDir/L"圣人视觉识别系统.html",page);
+        writeFileAll(g.runDir/L"圣人视觉调校台.html",page);
         // Models in the EXE root must neither appear nor enable an engine.
         for(const auto name:{L"根目录模型.onnx",L"根目录模型.trt",L"任意模型.param",L"任意模型.bin"})
             std::ofstream(directory/name).put('x');
@@ -117,7 +117,12 @@ int main() {
         for(const auto name:{L"同时存在.param",L"同时存在.bin",L"同时存在.onnx",L"同时存在.trt"}) std::ofstream(modelDirectory/name).put('x');
         const auto allFormats="{\"name\":\""+model_files::utf8(L"同时存在")+"\",\"engines\":[1,2,3]}";
         require(request("/model-catalog.json").find(allFormats)!=std::string::npos,"Same model must expose all three engines through HTTP");
-        configInit(); configSyncAll(false);
+        writeFileAll(g.cfgPath, ansiToUtf8("线程移动=false\n移动延时=4\n"));
+        configInit(); configApplyStartupDefaults(); configSyncAll(true);
+        require(g.settings.snapshot().moveDelay == 4 && !g_hash.contains("线程移动") &&
+            readFileAll(g.cfgPath).find(ansiToUtf8("线程移动")) == std::string::npos &&
+            request("/config.js").find(ansiToUtf8("线程移动")) == std::string::npos,
+            "Startup must retire the old movement toggle and retain the segment count");
         require(request("/api", ansiToUtf8("模型名称|同时存在")).starts_with("HTTP/1.1 201 "), "Cannot select shared model");
         for (int engine : {2, 3, 1, 3, 2}) {
             const auto value = std::to_string(engine);
@@ -316,12 +321,64 @@ int main() {
             readFileAll(g.cfgPath).find(ansiToUtf8("准星精度"))==std::string::npos,
             "Preset import must preserve base confidence and discard old crosshair values");
         const std::string largePage = page + std::string(512 * 1024, ' ');
-        writeFileAll(g.runDir/L"圣人视觉识别系统.html", largePage);
+        require(g.settings.snapshot().moveDelay == 6,
+            "A preset without movement settings should load the defaults");
+        for (const std::string key : {"线程移动", "线程外移动"}) {
+            for (const auto* value : {"true", "false"}) {
+                writeFileAll(g.runDir/L"配置保存"/L"旧线程.js",
+                    ansiToUtf8(key + "=" + value + "\n移动延时=4\n自动截图=true\n延时频率=0\n"));
+                require(request("/api", ansiToUtf8("导入配置|旧线程")).starts_with("HTTP/1.1 201 "),
+                    "Cannot import a preset containing the retired movement option");
+                const auto current = g.settings.snapshot();
+                const auto config = request("/config.js");
+                require(current.moveDelay == 4 && current.autoShot && current.delayFreq == 0 &&
+                    config.find(ansiToUtf8("\"移动延时\":4")) != std::string::npos &&
+                    config.find(ansiToUtf8("\"自动截图\":true")) != std::string::npos &&
+                    config.find(ansiToUtf8("\"延时频率\":0")) != std::string::npos,
+                    "Preset values must agree between the runtime and webpage");
+                const auto saved = readFileAll(g.cfgPath);
+                require(!g_hash.contains(key) && !g_webConfig.contains(key) &&
+                    saved.find(ansiToUtf8(key)) == std::string::npos && config.find(ansiToUtf8(key)) == std::string::npos,
+                    "The retired option must not survive import, save or web export");
+                require(request("/api", ansiToUtf8(key + "|" + value)).starts_with("HTTP/1.1 400 ") &&
+                    readFileAll(g.cfgPath) == saved, "An old page must not restore the retired option");
+            }
+        }
+        for (int steps : {6, 4, 2}) {
+            const auto value = std::to_string(steps);
+            require(request("/api", ansiToUtf8("移动延时|" + value)).starts_with("HTTP/1.1 201 ") &&
+                g.settings.snapshot().moveDelay == steps, "Web movement preset did not reach the runtime");
+            configInit();
+            configSyncAll(false);
+            require(g.settings.snapshot().moveDelay == steps &&
+                request("/config.js").find(ansiToUtf8("\"移动延时\":" + value)) != std::string::npos,
+                "Reload did not restore the stored movement preset");
+        }
+        for (const auto [legacy, expected] : {std::pair{"5",6}, {"3",4}, {"1",2}, {"10",6}, {"0",6},
+                 {"\"人类极限\"",6}, {"\"光速移动\"",4}, {"\"一帧拉枪\"",2}, {"\"未知\"",6}}) {
+            writeFileAll(g.runDir/L"配置保存"/L"旧手感.js",
+                ansiToUtf8(std::string("移动延时=") + legacy + "\n"));
+            require(request("/api", ansiToUtf8("导入配置|旧手感")).starts_with("HTTP/1.1 201 ") &&
+                g.settings.snapshot().moveDelay == expected &&
+                request("/config.js").find(ansiToUtf8("\"移动延时\":" + std::to_string(expected))) != std::string::npos &&
+                readFileAll(g.cfgPath).find(ansiToUtf8("移动延时=" + std::to_string(expected) + "\r\n")) != std::string::npos,
+                "An imported legacy movement preset must be saved with its new count");
+        }
+        writeFileAll(g.runDir/L"配置保存"/L"旧限速.js", ansiToUtf8("移动速度上限=2400\n移动延时=4\n"));
+        require(request("/api", ansiToUtf8("导入配置|旧限速")).starts_with("HTTP/1.1 201 ") &&
+            readFileAll(g.cfgPath).find(ansiToUtf8("移动速度上限")) == std::string::npos &&
+            request("/config.js").find(ansiToUtf8("移动速度上限")) == std::string::npos,
+            "Imported speed cap must be discarded");
+        require(request("/api", ansiToUtf8("移动速度上限|2400")).starts_with("HTTP/1.1 400 "),
+            "Old browser speed cap write must be rejected");
+        writeFileAll(g.runDir/L"圣人视觉调校台.html", largePage);
         const auto largeResponse = request("/");
         const auto bodyOffset = largeResponse.find("\r\n\r\n");
         require(bodyOffset != std::string::npos && largeResponse.substr(bodyOffset + 4) == largePage,
             "Large scatter/gather HTTP response lost or duplicated payload bytes");
-        std::filesystem::remove(directory/L"圣人视觉识别系统.html");
+        std::filesystem::remove(directory/L"圣人视觉调校台.html");
+        require(request("/").find(ansiToUtf8("圣人视觉调校台.html")) != std::string::npos,
+            "Missing-page instructions must name the deployed panel");
         require(request("/models.json?engine=3").find("HTTP/1.1 404 ")==0,"Missing panel protection broken");
         require(request("/model-catalog.json").find("HTTP/1.1 404 ")==0,"Catalog missing-panel protection broken");
         std::filesystem::remove_all(cleanupDirectory);WSACleanup();

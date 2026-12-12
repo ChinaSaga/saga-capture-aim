@@ -1,5 +1,6 @@
 #pragma once
 #include "Inference.h"
+#include "YoloScores.h"
 #include <mat.h>
 #include <opencv2/core.hpp>
 #include <immintrin.h>
@@ -45,6 +46,19 @@ void ensure_buffers(int num_anchors, int num_classes)
     std::vector<size_t> classCursor_;
 public:
     void reset() { g_last_num_anchors = 0; g_last_num_classes = 0; }
+    // A direct Vulkan download already contains planar FP16. Expand the
+    // scores in registers and convert coordinates only for retained boxes.
+    int runHalf(const ncnn::Mat& out, int width, int height, float conf, float iou, DetectObject* result) {
+        if (out.empty() || !result || out.dims != 2 || out.elempack != 1 ||
+            out.elemsize != sizeof(uint16_t) || out.w <= 0 || out.h <= 4) return -4;
+        ensure_buffers(out.w, out.h - 4);
+        g_proposals.clear();
+        forEachYoloBox<true>(static_cast<const uint16_t*>(out.data), out.w, out.h - 4, conf,
+            [&](size_t, float score, int label, float cx, float cy, float w, float h) {
+                g_proposals.emplace_back(cv::Rect_<float>(cx-w*.5f, cy-h*.5f, w, h), label, score);
+            });
+        return suppress(out.h - 4, float(width), float(height), iou, result);
+    }
     int run(ncnn::Mat& out, float scale, int pad_x, int pad_y, int img_w, int img_h, float conf_thres, float nms_thres, DetectObject* out_objects) {
         if (out.empty() || !out_objects || out.elempack != 1 || out.elemsize != sizeof(float) ||
             (out.dims != 2 && !(out.dims == 3 && out.c == 1)) || scale <= 0) return -4;
@@ -139,6 +153,10 @@ public:
             if (!(score < conf_thres)) appendCandidate(anchor, score, label);
         }
 
+        return suppress(num_classes, fw, fh, nms_thres, out_objects);
+    }
+private:
+    int suppress(int num_classes, float fw, float fh, float nms_thres, DetectObject* out_objects) {
         // ── 5. NMS ─────────────────────────
         g_objects.clear();
         const float nms_thres_plus1 = 1.0f + nms_thres;

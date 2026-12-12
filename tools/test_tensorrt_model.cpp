@@ -2,6 +2,7 @@
 // Build: tools/build_performance.ps1 -Source tools/test_tensorrt_model.cpp -Name test_tensorrt_model
 // Run only when the GPU is free: test_tensorrt_model MODEL.trt IMAGE
 // Copy this EXE beside the deployed DLLs to verify deployment resolution.
+#define SAGA_TRT_TEST
 #include "../src/TensorRT.cpp"
 #include "../src/TrtRuntime.cpp"
 #include <array>
@@ -59,10 +60,19 @@ void same(const Objects& expected, const Objects& actual, const char* stage) {
                 a.label == b.label && a.prob == b.prob, std::string(stage) + ": detection values changed at index " + std::to_string(i));
     }
 }
-std::vector<unsigned char> rawOutput() {
-    require(detector && detector->cpuOutput && detector->outputBytes, "No production output buffer");
-    const auto* data = static_cast<const unsigned char*>(detector->cpuOutput);
-    return {data, data + detector->outputBytes};
+std::vector<unsigned char> rawOutput(Detector* model = detector) {
+    require(model && model->gpuOutput && model->outputBytes, "No production output buffer");
+    if (!model->packedOutput.available()) {
+        const auto* data = static_cast<const unsigned char*>(model->cpuOutput);
+        return {data,data+model->outputBytes};
+    }
+    // Production can return only candidates. Read the original tensor for
+    // this test so it still compares every byte, including rejected anchors.
+    std::vector<unsigned char> raw(model->outputBytes);
+    auto& api = trt::library();
+    trt::checkCuda(api.cudaMemcpyAsync(raw.data(),model->gpuOutput,raw.size(),cudaMemcpyDeviceToHost,model->stream),"Read raw tensor");
+    trt::checkCuda(api.cudaStreamSynchronize(model->stream),"Wait for raw tensor");
+    return raw;
 }
 std::vector<unsigned char> topDownBmp(const cv::Mat& image) {
     const size_t stride = (size_t(image.cols) * 3 + 3) & ~size_t(3);
@@ -117,10 +127,15 @@ void module(const wchar_t* name) {
     std::cout << "loaded " << utf8(name) << "=" << utf8(filename) << '\n';
 }
 void comparePackedFrames(const std::filesystem::path& engine, const cv::Mat& source) {
-    if (!detector->packedInput.available()) return;
+    const bool hasInput = detector->packedInput.available(), hasOutput = detector->packedOutput.available();
+    if (!hasInput && !hasOutput) return;
     Detector host;
     host.load(engine);
     host.packedInput.reset();
+    if (host.packedOutput.available()) {
+        host.packedOutput.reset();
+        trt::checkCuda(trt::library().cudaHostAlloc(&host.cpuOutput,host.outputBytes,cudaHostAllocDefault),"Reference output");
+    }
     const auto shape = detector->shape;
     cv::Mat tight;
     cv::resize(source, tight, shape);
@@ -137,14 +152,47 @@ void comparePackedFrames(const std::filesystem::path& engine, const cv::Mat& sou
         const int n = host.detect(image, .25f, .45f, expected.objects.data());
         const int m = detector->detect(image, .25f, .45f, actual.objects.data());
         same(expected.finish(n), actual.finish(m), "packed and host normalization");
-        require(detector->usePacked == (image.size() == shape), "Incorrect packed/letterbox path");
-        require(!std::memcmp(host.cpuOutput, detector->cpuOutput, host.outputBytes), "Raw engine output changed");
+        require(detector->usePacked == (hasInput && image.size() == shape), "Incorrect packed/letterbox path");
+        require(rawOutput(&host) == rawOutput(), "Raw engine output changed");
         trt::checkCuda(api.cudaMemcpyAsync(input.data(), detector->gpuInput, input.size(), cudaMemcpyDeviceToHost, detector->stream),
             "Read normalized tensor for verification");
         trt::checkCuda(api.cudaStreamSynchronize(detector->stream), "Wait for normalized tensor");
         require(!std::memcmp(host.cpuInput, input.data(), input.size()), "FP16 input tensor changed");
     }
-    std::cout << "PASS packed/letterbox transitions, compact and strided crops, all byte values, identical FP16 tensors, raw outputs and detections\n";
+    for (float threshold : {0.f,.9f,.1f,.5f,.999f,.25f}) {
+        Results expected, actual;
+        const int n = host.detect(tight,threshold,.45f,expected.objects.data());
+        const int m = detector->detect(tight,threshold,.45f,actual.objects.data());
+        same(expected.finish(n),actual.finish(m),"Changing threshold during graph replay");
+    }
+    std::cout << "PASS packed input=" << hasInput << " output=" << hasOutput
+              << ", compact and strided crops, all byte values, identical tensors, raw outputs and detections\n";
+
+    // Reject the optional launch after its preceding work has been queued.
+    // The current frame and subsequent graph replays must remain valid.
+    for (bool rejectInput : {true, false}) {
+        if (!(rejectInput ? hasInput : hasOutput)) continue;
+        Detector fallback;
+        fallback.load(engine);
+        if (!rejectInput && hasInput) {
+            Results first;
+            const int n = fallback.detect(padded,.25f,.45f,first.objects.data());
+            first.finish(n);
+            require(fallback.hostGraph.executable, "Host graph was not captured");
+        }
+        fallback.packedInput.failLaunch = rejectInput;
+        fallback.packedOutput.failLaunch = !rejectInput;
+        for (const cv::Mat& image : {tight, padded, ramp, roi}) {
+            Results expected, actual;
+            const int n = host.detect(image,.25f,.45f,expected.objects.data());
+            const int m = fallback.detect(image,.25f,.45f,actual.objects.data());
+            same(expected.finish(n),actual.finish(m),"Optional launch fallback");
+            require(rawOutput(&host) == rawOutput(&fallback), "Fallback raw tensor changed");
+        }
+        require(!(rejectInput ? fallback.packedInput.available() : fallback.packedOutput.available()),
+            "Rejected optimization was not retired");
+        std::cout << "PASS simulated " << (rejectInput ? "input" : "output") << " launch failure and recovery\n";
+    }
 }
 }
 
@@ -173,6 +221,17 @@ int wmain(int argc, wchar_t** argv) {
         Environment graph;
         graph.enabled(false);
         load(path);
+        if (gpu_performance::enabled()) {
+            auto& api = trt::library();
+            auto priority = reinterpret_cast<decltype(&::cudaStreamGetPriority)>(
+                GetProcAddress(GetModuleHandleW(L"cudart64_13.dll"), "cudaStreamGetPriority"));
+            int lowest = 0, highest = 0, actual = 0;
+            require(priority && api.cudaDeviceGetStreamPriorityRange &&
+                api.cudaDeviceGetStreamPriorityRange(&lowest,&highest)==cudaSuccess &&
+                priority(detector->stream,&actual)==cudaSuccess && actual==highest,
+                "Inference stream does not have the highest supported priority");
+            std::cout << "PASS CUDA stream priority=" << actual << " highest=" << highest << '\n';
+        }
         if (expectFp16) {
             require(detector->inputType == nvinfer1::DataType::kHALF && detector->outputType == nvinfer1::DataType::kHALF,
                 "Expected FP16 model I/O; FLOAT engine must not pass this check");

@@ -212,14 +212,15 @@ int main() {
         Peer peer;
         {
             cat::Device wrongKey;
-            check(wrongKey.connect("127.0.0.1", peer.port(), "ffffffff", 40) != cat::ErrorCode::SUCCESS, "wrong UUID cannot connect");
+            check(wrongKey.connect("127.0.0.1", peer.port(), "ffffffff", 40, cat::Protocol::Cat12) != cat::ErrorCode::SUCCESS, "wrong UUID cannot connect");
         }
         boxMove(2, 3); boxDown(1); boxUp(1);
         check(boxLastMoveNeedsDelay(), "MAKCU retains movement pacing");
         check(makcuMoves == 1 && makcuDowns == 1 && makcuUps == 1 && boxButtonState(2), "MAKCU default route");
         check(!boxKeyState(1030) && !boxKeyState(1001), "MAKCU never substitutes local keyboard state");
         auto session = std::make_shared<CatSession>();
-        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100) == cat::ErrorCode::SUCCESS, "CAT handshake");
+        session->legacy12 = true;
+        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100, cat::Protocol::Cat12) == cat::ErrorCode::SUCCESS, "CAT handshake");
         check(session->device.startMonitor(0, 100) == cat::ErrorCode::SUCCESS, "ephemeral monitor port handshake");
         boxDown(1);
         switchRoute(session);
@@ -350,13 +351,13 @@ int main() {
         peer.dropMonitor = false;
         check(session->device.startMonitor(0, 100) == cat::ErrorCode::SUCCESS, "monitor restart after failure");
         session->device.disconnect();
-        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100) == cat::ErrorCode::SUCCESS, "reconnect socket lifecycle");
+        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100, cat::Protocol::Cat12) == cat::ErrorCode::SUCCESS, "reconnect socket lifecycle");
         session.reset();
 
         // Exercise the production background worker, including timeout/fallback
         // and a settings change that disables further CAT connections.
         { std::lock_guard<std::mutex> lock(settingsMutex);
-          settings = {"127.0.0.1", std::to_string(peer.port()), "1234abcd", true}; ++settingsVersion; }
+          settings = {"127.0.0.1", std::to_string(peer.port()), "1234abcd", true, true}; ++settingsVersion; }
         g.running = true;
         std::thread worker(catWorker);
         try {

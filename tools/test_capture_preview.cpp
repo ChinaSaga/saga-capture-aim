@@ -20,10 +20,24 @@ std::string ansiToUtf8(const std::string&) { std::abort(); }
 std::string utf8ToAnsi(const std::string&) { std::abort(); }
 bool sagaEnumDevices(std::string&) { std::abort(); }
 bool sagaEnumFormats(const char*, std::string&) { std::abort(); }
-void makcuMove(float, float) { std::abort(); }
-bool trajReady() { std::abort(); }
+static bool trajectoryLoaded = false;
+static int manualSteps = 0;
+static float expectedManualDistance = 12.f;
+static float expectedManualFactor = .2f;
+static void recordManualMove(int steps, float x, float y) {
+    if (manualSteps || x != expectedManualDistance || y != 0.0f) std::abort();
+    manualSteps = steps;
+}
+void makcuMove(float x, float y) { recordManualMove(1, x, y); }
+bool trajReady() { return trajectoryLoaded; }
 bool trajReloadIfChanged() { std::abort(); }
-void trajMove10(float, float) { std::abort(); }
+POINT moveWithSteps(float x, float y, int steps, float curveX, float curveY, float scale, std::uint64_t generation) {
+    if (generation) std::abort();
+    if (std::abs(curveX - coefficient_move::effectiveDistance(100.0)) > .00001f || curveY != 0.f ||
+        std::abs(scale - expectedManualFactor) > .00001f) std::abort();
+    recordManualMove(steps,x,y);
+    return {LONG(x), LONG(y)};
+}
 static std::atomic<int> restoredCaptures{0};
 bool startCapture(const char* device, int width, int height, const char* codec, int fps) {
     if (std::string(device)!="fixture-device" || width!=1920 || height!=1080 ||
@@ -91,6 +105,29 @@ int main() {
         HWND window = CreateWindowA(wc.lpszClassName, "", WS_POPUP,
             0, 0, 1080, 792, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "test window creation failed");
+        HWND moveTest = CreateWindowA("BUTTON", "", WS_CHILD, 0, 0, 120, 32, window,
+            (HMENU)102, wc.hInstance, nullptr);
+        require(moveTest != nullptr, "Create manual move button");
+        auto settings = g.settings.snapshot();
+        settings.moveFactor = .2f;
+        for (bool loaded : {false, true}) {
+            trajectoryLoaded = loaded;
+            for (float factor : {.05f, .2f, .618f, 2.f}) for (int steps : {6, 4, 2}) {
+                settings.moveFactor = expectedManualFactor = factor;
+                expectedManualDistance = static_cast<float>(coefficient_move::calculate({100., 0.}, factor).x);
+                settings.moveDelay = steps;
+                g.settings.replace(settings);
+                updateMoveTestAvailability(window);
+                require(bool(IsWindowEnabled(moveTest)),
+                    "Manual test availability must follow the current preset and model");
+                if (!IsWindowEnabled(moveTest)) continue;
+                manualSteps = 0;
+                wndProc(window, WM_COMMAND, MAKEWPARAM(102, BN_CLICKED), (LPARAM)moveTest);
+                while (g_moveTestBusy.load()) Sleep(1);
+                require(manualSteps == steps, "Manual test dispatched the wrong preset");
+            }
+        }
+        DestroyWindow(moveTest);
         HDC target = CreateCompatibleDC(nullptr);
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);

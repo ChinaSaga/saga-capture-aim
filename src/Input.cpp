@@ -22,7 +22,10 @@ void hotkeyThread()
             readKey(key, pressed);
             return pressed;
         });
-        g.aimKeyDown = g.aimProfiles.activate(alwaysOn ? 0 : physical, config.revision);
+        const bool held = g.aimProfiles.activate(alwaysOn ? 0 : physical, config.revision);
+        const bool wasHeld = g.aimKeyDown.exchange(held);
+        if (held && !wasHeld) g.screenshotWake.notify();
+        if (!held && wasHeld) g.moveWake.notify();
         // Repeat only while a configured aim key is physically held, even in always-on mode.
         g.aimPhysicalDown = physical >= 0;
         boxSetRangePressActive(g.rangePressKey.load() > 1000 && g.aimPhysicalDown.load());

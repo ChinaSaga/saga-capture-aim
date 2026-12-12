@@ -54,11 +54,19 @@ public:
         }
         const double dt=(timestampMs-lastTime_)*.001;
         if (dt < .0001) return {}; // No duplicate-frame integration.
+        // Two legs can share a rank. Their detector order can change between
+        // frames, so only estimate velocity from an unambiguous shared part.
+        const auto uniquePart=[](const aimlock::Memory& parts, int index) {
+            for (int i=0;i<parts.count;++i)
+                if (i!=index && parts.part[i].lockType==parts.part[index].lockType) return false;
+            return true;
+        };
         int current=-1, old=-1;
         double largest=-1;
         for (int i=0;i<person.count;++i) for (int j=0;j<previous_.count;++j)
             if (person.part[i].lockType==previous_.part[j].lockType &&
-                person.part[i].w*person.part[i].h>largest) {
+                person.part[i].w*person.part[i].h>largest &&
+                uniquePart(person,i) && uniquePart(previous_,j)) {
                 current=i;old=j;largest=person.part[i].w*person.part[i].h;
             }
         Point delta;
@@ -209,16 +217,16 @@ private:
     Point lead_,feed_,lastTotals_;
 };
 
-// Add AFTER the old radial cap: adding distance before that cap cannot speed up
-// far-target movement. Disabled compensation is bit-for-bit the original output.
-inline Point calculate(Point error,double factor,Point compensation,Point lead={},Point feed={},int multiplier=1) {
+// Shape the base move by distance. The existing catch-up and feed-forward
+// terms are in command space.
+inline Point calculate(Point error,double factor,Point compensation,Point lead={},Point feed={}) {
     if (!coefficient_move::finite(lead.x) || !coefficient_move::finite(lead.y) ||
         !coefficient_move::finite(feed.x) || !coefficient_move::finite(feed.y)) return {};
-    const auto base=coefficient_move::calculate({error.x+lead.x,error.y+lead.y},factor,multiplier);
+    const auto base=coefficient_move::calculate({error.x+lead.x,error.y+lead.y},factor);
     if (!coefficient_move::finite(error.x) || !coefficient_move::finite(error.y)) return {};
     if (!coefficient_move::finite(factor) || factor<=0 ||
         !coefficient_move::finite(compensation.x) || !coefficient_move::finite(compensation.y)) return base;
-    const double gain=coefficient_move::effectiveFactor(factor,multiplier);
-    return {std::round(base.x+compensation.x*gain+feed.x),std::round(base.y+compensation.y*gain+feed.y)};
+    const double gain=(std::min)(factor,10.0);
+    return {base.x+compensation.x*gain+feed.x,base.y+compensation.y*gain+feed.y};
 }
 }

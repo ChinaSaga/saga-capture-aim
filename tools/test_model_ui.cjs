@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const page = fs.readFileSync(path.join(__dirname, '../web/圣人视觉识别系统.html'), 'utf8');
+const page = fs.readFileSync(path.join(__dirname, '../web/圣人视觉调校台.html'), 'utf8');
 for (const match of page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new vm.Script(match[1]);
 const elements = new Map();
 for (const name of ['模型名称', '模型列表状态', '配置读写状态', '模型实时范围', '模型加载状态', 'NCNN', 'ONNX', 'TensorRT']) {

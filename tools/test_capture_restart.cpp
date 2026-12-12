@@ -62,7 +62,8 @@ void canvasDraw(const std::vector<unsigned char>&) { std::abort(); }
 void uiSetShowImg(bool) { std::abort(); }
 void sleepMs(int ms) { ++sleeping; Sleep(ms); }
 std::string ansiToUtf8(const std::string& value) { return value; }
-bool captureAcquire(CaptureFrame&, unsigned long long&, unsigned) {
+bool captureAcquire(CaptureFrame&, unsigned long long&, unsigned) { std::abort(); }
+bool captureWaitSequence(unsigned long long&, unsigned) {
     { std::lock_guard<std::mutex> lock(testMutex); statisticsThreads.insert(std::this_thread::get_id()); }
     ++acquired;
     if (holdAcquire) {

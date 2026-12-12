@@ -37,14 +37,14 @@ namespace cat {
         disconnect();
     }
 
-    ErrorCode Device::connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms) {
+    ErrorCode Device::connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms, Protocol protocol) {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
 
         if (m_impl->connected.load()) {
             return ErrorCode::SUCCESS;
         }
 
-        auto result = m_impl->catNet->init(ip, port, uuid, timeout_ms);
+        auto result = m_impl->catNet->init(ip, port, uuid, timeout_ms, protocol);
         
         if (result == CatNetCore::ErrorCode::SUCCESS) {
             m_impl->connected.store(true);

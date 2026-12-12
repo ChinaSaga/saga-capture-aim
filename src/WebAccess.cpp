@@ -271,7 +271,7 @@ void webAccessMonitor(WebListeners listeners)
         ? L"防火墙预设：已配置当前 EXE 的 TCP " + ports + L" 局域网规则（域/专用/公用网络，仅本地子网）。\r\n"
         : L"防火墙预设失败：" + std::wstring(code) + L"。请检查管理员权限、Windows 防火墙/BFE 服务或系统策略。\r\n";
     const auto directory = executableDirectory();
-    const auto page = directory / L"圣人视觉识别系统.html";
+    const auto page = directory / L"圣人视觉调校台.html";
     const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(listeners.port) + L"/";
     while (g.running.load() && monitorEnabled.load()) {
         int probe = probeLocalHttp(listeners.port);
@@ -284,7 +284,7 @@ void webAccessMonitor(WebListeners listeners)
         report += probe == 0 ? L"本机 HTTP 自检：通过，已收到当前程序的响应。\r\n"
             : L"本机 HTTP 自检：失败，错误 " + std::to_wstring(probe) + L"，请检查本机安全软件。\r\n";
         report += hasPage ? L"网页文件：可以读取。\r\n" :
-            L"网页文件：网页不存在、为空或不可读取；将可读的 圣人视觉识别系统.html 放在 EXE 同目录后刷新。\r\n";
+            L"网页文件：网页不存在、为空或不可读取；将可读的 圣人视觉调校台.html 放在 EXE 同目录后刷新。\r\n";
         report += listeners.notes;
         report += listeners.lan ? L"监听范围：本机和局域网 IPv4。\r\n\r\n" :
             L"监听范围：仅本机（系统拒绝局域网监听），本机调参仍可使用上面的地址。\r\n\r\n";

@@ -59,24 +59,19 @@ void frameThreadCapture()
     timer.start();
     int count = 0;
     unsigned long long sequence = 0;
-    CaptureFrame snapshot;
     while (g.running.load())
     {
-        EnterCriticalSection(&g_frameLock);
-        const auto generation = g_captureSourceGeneration.load(std::memory_order_relaxed);
+        // Publication rechecks both values under g_frameLock after the wait.
+        const auto generation = g_captureSourceGeneration.load(std::memory_order_acquire);
         const bool local = g.captureRunning && !(generation & 1u);
-        LeaveCriticalSection(&g_frameLock);
         if (!local) {
             timer.start();
             count = 0;
             sleepMs(20);
             continue;
         }
-        if (captureAcquire(snapshot, sequence, 50))
+        if (captureWaitSequence(sequence, 50))
         {
-            // Preview and training screenshots acquire their own short-lived
-            // leases only when needed. Publishing statistics needs no pixels.
-            snapshot = {};
             EnterCriticalSection(&g_frameLock);
             const bool current = g.captureRunning && generation == g_captureSourceGeneration.load(std::memory_order_relaxed);
             if (current) {
@@ -361,7 +356,8 @@ void frameThreadRender()
 // ============================================================================
 //  线程_截图保存（退格键自动截图）
 // ============================================================================
-void frameThreadShotSave()
+template<class Wait>
+static void screenshotLoop(Wait wait)
 {
     long long lastWrite = 0;
     unsigned long long captureSequence = 0;
@@ -372,10 +368,11 @@ void frameThreadShotSave()
     while (g.running.load())
     {
         if (!settings.get().autoShot) {
-            if (!g.settings.waitUntilEnabled(&RuntimeSettings::autoShot)) return;
+            if (!g.settings.waitUntilAutoShotEnabled()) return;
             continue;
         }
-        long long now = nowMs();
+        g.screenshotWake.arm();
+        const long long now = nowMs();
 
         if (g.aimKeyDown.load())
         {
@@ -397,6 +394,7 @@ void frameThreadShotSave()
 
                 if (frame.owner || !local.empty())
                 {
+                    g.screenshotWake.cancel();
                     // 原版文件名是 L_时间_取现行时间戳() = 13 位【毫秒】时间戳；
                     // 截图节流是 80ms（每秒最多 ~12 张），秒级文件名会互相覆盖
                     long long ts = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -418,8 +416,18 @@ void frameThreadShotSave()
             }
         }
 
-        sleepMs(10);
+        // Strict >80 ms stays intact. Do not wake on every detection while
+        // throttled. Otherwise a key edge or detection wakes us immediately.
+        const auto remaining = lastWrite + 81 - nowMs();
+        if (remaining > 0) wait(static_cast<int>(remaining), true);
+        else if (g.running) wait(g.aimKeyDown ? 10 : 50, false);
     }
+    g.screenshotWake.cancel();
+}
+
+void frameThreadShotSave()
+{
+    screenshotLoop([](int ms, bool throttled) { g.screenshotWake.wait(ms, throttled); });
 }
 
 // ============================================================================

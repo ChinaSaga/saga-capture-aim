@@ -6,6 +6,7 @@
 #include <functional>
 
 namespace cat {
+    enum class Protocol { Km20, Cat12 };
 
     // 设备错误代码
     enum class ErrorCode {
@@ -42,7 +43,8 @@ namespace cat {
         ~Device();
 
         // 核心连接功能
-        ErrorCode connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms = 5000);
+        ErrorCode connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms = 5000,
+                          Protocol protocol = Protocol::Km20);
         bool isConnected() const;
         void disconnect();
 

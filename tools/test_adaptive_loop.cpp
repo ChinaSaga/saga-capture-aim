@@ -38,7 +38,7 @@ float fixtureScore=.95f, fixtureFloor=0.f, changeConfidence=-1.f;
 std::vector<float> observedFloors;
 std::string switchModelAfterFirst;
 bool alignedPointFixture=false;
-std::vector<int> alignedMovesX,alignedMovesY;
+std::vector<double> alignedMovesX,alignedMovesY;
 bool wideFixture=false;
 int tileCalls=0;
 std::vector<int> observedWidths;
@@ -50,6 +50,7 @@ struct FrameSpec {
     int toggle=-1;
     int atMs=-1, offsetY=0, label=0;
     bool consume=true;
+    std::vector<DetectObject> detections;
 };
 std::vector<FrameSpec> scenario;
 struct EmittedMove {
@@ -67,13 +68,14 @@ void markPixels(unsigned char* pixels, int width, int height) {
     }
 }
 bool captureAcquire(CaptureFrame& f, unsigned long long& seq, unsigned) {
-    if (recordMoves && frameIndex > 0 && scenario[frameIndex-1].consume && g.settings.snapshot().threadMove) {
-        aimMoveOnce();
-        aimMoveOnce(); // A second consumer poll must not duplicate a frame.
+    if (recordMoves && frameIndex > 0 && scenario[frameIndex-1].consume) {
+        const auto settings = g.settings.snapshot();
+        consumeMovement(settings);
+        consumeMovement(settings); // A second worker iteration must not duplicate a frame.
     }
     if(alignedPointFixture && frameIndex>0) {
         alignedMovesX.push_back(g.moveDx);alignedMovesY.push_back(g.moveDy);
-        aimMoveOnce();
+        consumeMovement(g.settings.snapshot());
     }
     if(frameIndex == scenario.size()) { g.running=false; return false; }
     if(commitCropDuringAcquire) {
@@ -106,6 +108,11 @@ int detectFrame(DetectObject* out) {
     const auto spec=scenario[frameIndex++];
     if(spec.fail) return -1;
     if(!spec.target) return 0;
+    if(!spec.detections.empty()) {
+        assert(spec.detections.size()<=99);
+        std::copy(spec.detections.begin(),spec.detections.end(),out);
+        return int(spec.detections.size());
+    }
     if(alignedPointFixture) {
         const int index=frameIndex-1;
         const float center=crop*.5f-60+index*1.5f;
@@ -194,31 +201,20 @@ void RunTimer::start() {}
 double RunTimer::ms() const { return 0; }
 double round2(double value) { return std::round(value * 100.0) / 100.0; }
 int sent = 0;
-bool publishDuringMove = false;
 void makcuMove(float x, float y) {
     if (alignedPointFixture) return;
     if (recordMoves) { emitted.push_back({frameIndex-1, 1, int(x), int(y)}); return; }
     ++sent;
     assert(x == 10 && y == 20);
-    if (publishDuringMove) {
-        EnterCriticalSection(&g_moveLock);
-        g.moveDx = 30; g.moveDy = 40;
-        LeaveCriticalSection(&g_moveLock);
-        aimMoveOnce(); // A second consumer cannot send concurrently.
-    }
 }
 void recordTrajectory(int steps, float x, float y) {
     if (recordMoves) emitted.push_back({frameIndex-1, steps, int(x), int(y)});
     else makcuMove(x,y);
 }
-void trajMove3(float x, float y) { recordTrajectory(3,x,y); }
-void trajMove5(float x, float y) { recordTrajectory(5,x,y); }
-void trajMove10(float x, float y) { recordTrajectory(10,x,y); }
-static void publish() {
-    g.moveDx = 10; g.moveDy = 20;
-    g.moveEpoch = g.inferenceEpoch;
-    g.moveFrameTime = nowMs();
-    g.moveProfileToken = g.aimProfiles.token();
+POINT moveWithSteps(float x, float y, int steps, float, float, float, std::uint64_t generation) {
+    assert(generation == g.moveGeneration);
+    recordTrajectory(steps,x,y);
+    return {LONG(x), LONG(y)};
 }
 
 static void testAcquisitionMovement() {
@@ -237,78 +233,77 @@ static void testAcquisitionMovement() {
     auto missing = target(5, 0); missing.target = false;
     auto released = target(17, 60); released.key = false;
     auto settings = g.settings.snapshot();
-    settings.delayFreq = 0; settings.moveDelay = 5; settings.crossClass = 0;
+    settings.delayFreq = 0; settings.moveDelay = 6; settings.crossClass = 0;
     aim_profiles::Config config;
     config.profiles[0].lockRange = 320;
     config.profiles[0].centerRange = 0;
     config.profiles[0].moveFactor = .25f;
     g.aimProfiles.replace(config);
 
-    const auto replay = [&](std::vector<FrameSpec> frames, std::vector<EmittedMove> expected,
-                            std::vector<EmittedMove> deferred = {}) {
+    g.settings.replace(settings);
+    const auto replay = [&](std::vector<FrameSpec> frames, std::vector<int> required) {
         scenario = std::move(frames);
-        for (int engine : {1,2,3}) for (bool threaded : {false,true}) {
-            settings.threadMove = threaded; g.settings.replace(settings);
+        for (int engine : {1,2,3}) {
             g.engine = engine; g.running = true; liveFrame = false; frameIndex = 0;
             emitted.clear();
             aimThread(engine);
-            const auto& required = threaded && !deferred.empty() ? deferred : expected;
-            if (emitted != required) {
-                std::cerr << "engine=" << engine << " threaded=" << threaded
-                          << " initial distance=" << scenario.front().distance << '\n';
-                for (auto m : emitted) std::cerr << "frame " << m.frame << " steps " << m.steps << " move " << m.x << "," << m.y << '\n';
+            assert(emitted.size() == required.size());
+            const auto factor = g.aimProfiles.active().profile.moveFactor;
+            double wantedX = 0, wantedY = 0, sentX = 0, sentY = 0;
+            for (size_t i = 0; i < emitted.size(); ++i) {
+                const auto& command = emitted[i];
+                assert(command.frame == required[i] && command.steps == settings.moveDelay);
+                const auto& frame = scenario[command.frame];
+                const auto desired = coefficient_move::calculate(
+                    {double(frame.distance), double(frame.offsetY)}, factor);
+                assert(std::abs(command.x - desired.x) <= 1.001);
+                assert(std::abs(command.y - desired.y) <= 1.001);
+                wantedX += desired.x; wantedY += desired.y;
+                sentX += command.x; sentY += command.y;
             }
-            assert(emitted == required);
+            // Continuous same-direction observations preserve fractional counts across frames.
+            const bool continuous = std::all_of(scenario.begin(), scenario.end(),
+                [](const FrameSpec& frame) {
+                    return frame.target && frame.key && frame.consume && frame.distance > 0;
+                });
+            if (continuous) {
+                assert(std::abs(sentX - wantedX) <= .501);
+                assert(std::abs(sentY - wantedY) <= .501);
+            }
         }
     };
-    // The third consumed movement uses the configured factor for every label.
+    // Every movement uses the configured factor for every label.
     for (int label : {0, 1, 2, 3}) {
         g.classEnabled[label] = true;
         std::vector<FrameSpec> frames{target(0,40),target(4,38),target(51,35),
             target(167,30),target(174,22),target(182,12),target(190,19)};
         for (auto& frame : frames) frame.label = label;
-        replay(frames, {{0,5,30,0},{1,5,29,0},{2,5,9,0},{3,5,8,0},
-                        {4,5,6,0},{5,5,3,0},{6,5,5,0}});
+        replay(frames, {0,1,2,3,
+                        4,5,6});
     }
-    const std::vector<FrameSpec> twoTargets{
-        target(0,32),target(5,32),target(10,32),target(15,32),
-        target(20,-32),target(25,-32),target(30,-32),target(35,-32)};
-    for (int count : {0,1,3}) for (int multiplier : {1,2,4}) {
-        settings.initialMoveCount = count;
-        settings.initialMoveMultiplier = multiplier;
-        std::vector<EmittedMove> expected;
-        for (int frame = 0; frame < 8; ++frame) {
-            const int normal = frame < 4 ? 8 : -8;
-            expected.push_back({frame,5,normal * (frame % 4 < count ? multiplier : 1),0});
-        }
-        replay(twoTargets, expected);
-    }
-    settings.initialMoveCount = 2;
-    settings.initialMoveMultiplier = 3;
     // The crosshair starts inside the box, crosses its center and sees a zero residual.
     replay({target(0,8),target(5,0),target(10,-8),target(15,-8),target(20,-8)},
-           {{0,5,6,0},{2,5,-6,0},{3,5,-2,0},{4,5,-2,0}});
+           {0,2,3,4});
     // Threaded publication may overwrite pending movement before the consumer polls.
     auto pending = target(0,32); pending.consume = false;
     replay({pending,pending,target(10,32),target(15,32),target(20,32),target(25,32)},
-           {{0,5,24,0},{1,5,24,0},{2,5,8,0},{3,5,8,0},{4,5,8,0},{5,5,8,0}},
-           {{2,5,24,0},{3,5,24,0},{4,5,8,0},{5,5,8,0}});
-    // Nested head/body observations share the initial movement budget.
+           {2,3,4,5});
+    // Nested head/body observations use the same movement factor.
     auto body = target(15,19,10);
     body.label = 1; body.width = 36; body.height = 60;
     replay({target(0,10),target(5,10),target(10,10),body},
-           {{0,5,8,0},{1,5,8,0},{2,5,3,0},{3,5,5,3}});
+           {0,1,2,3});
     replay({target(0,32),target(1,32),target(2,32),target(3,32),missing,
             target(8,32),target(10,32),target(12,32),target(14,32),released,target(20,32)},
-           {{0,5,24,0},{1,5,24,0},{2,5,8,0},{3,5,8,0},{5,5,24,0},
-            {6,5,24,0},{7,5,8,0},{8,5,8,0},{10,5,24,0}});
+           {0,1,2,3,5,
+            6,7,8,10});
     replay({target(0,8),target(2,8),target(4,8),target(6,8),
             target(10,-20,90),target(15,-20,90),target(20,-20,90),target(25,-20,90)},
-           {{0,5,6,0},{1,5,6,0},{2,5,2,0},{3,5,2,0},
-            {4,5,-15,68},{5,5,-15,68},{6,5,-5,23},{7,5,-5,23}});
+           {0,1,2,3,
+            4,5,6,7});
     fixedModelFixture = false; g.modelName = "sparse";
     replay({target(0,52),target(4,48),target(8,44),target(12,40),target(50,36)},
-           {{0,5,39,0},{1,5,36,0},{2,5,11,0},{3,5,10,0},{4,5,9,0}});
+           {0,1,2,3,4});
     assert(crop < 640);
     fixedModelFixture = true; g.modelName = "fixed";
     g.manualCropSize = 640;
@@ -317,16 +312,40 @@ static void testAcquisitionMovement() {
     g.aimProfiles.replace(config);
     assert(g.aimProfiles.activate(1, g.aimProfiles.config().revision));
     replay({target(0,240,-40),target(49,240,-40),target(150,240,-40)},
-           {{0,5,113,-19},{1,5,113,-19},{2,5,38,-6}});
+           {0,1,2});
     g.manualCropSize = 320;
     config.profiles[0].moveFactor = 10.f; g.aimProfiles.replace(config);
-    replay({target(0,70)}, {{0,5,2100,0}});
-    // Direction changes preserve the movement count.
+    replay({target(0,70)}, {0});
+    // Direction changes use the configured factor.
     config.profiles[0].moveFactor = .125f; g.aimProfiles.replace(config);
     replay({target(0,16,11),target(7,-2,18),target(19,1,10),target(26,10,15)},
-           {{0,5,6,4},{1,5,-1,7},{2,5,0,1},{3,5,1,2}});
+           {0,1,2,3});
     config.profiles[0].moveFactor = 0; g.aimProfiles.replace(config);
     replay({target(0,80),target(101,60)}, {});
+
+    // Reproduce 1796958567653.jpg through the production selection and movement
+    // loop, starting on either leg. Only the device callback is recorded.
+    g.manualCropSize = 480;
+    config.profiles[0].moveFactor = .2f;
+    config.profiles[0].secondLockPos = 20;
+    config.profiles[0].thirdLockPos = 0;
+    g.aimProfiles.replace(config);
+    const DetectObject left{218,240,49,211,2,.794f}, right{276,240,47,212,2,.851f};
+    const DetectObject torso{188,37,159,216,1,.903f}, head{244,40,53,67,0,.911f};
+    for (const auto& leg : {left,right}) for (int engine : {1,2,3}) {
+        scenario = {{0},{0},{0}};
+        scenario[0].detections = {leg};
+        scenario[1].detections = {torso,right,left};
+        scenario[2].detections = {head,torso,left,right};
+        g.engine = engine; g.running = true; liveFrame = false; frameIndex = 0;
+        emitted.clear();
+        aimThread(engine);
+        for (int frame : {1,2})
+            assert(std::any_of(emitted.begin(), emitted.end(), [frame](const EmittedMove& move) {
+                return move.frame == frame && move.y < 0;
+            }));
+        assert(g.boxDx == 31 && g.boxDy == -166);
+    }
     recordMoves = false;
 }
 
@@ -336,7 +355,7 @@ int main() {
     const auto dir=std::filesystem::temp_directory_path()/(L"saga-adaptive-loop-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
     assert(std::filesystem::create_directory(dir));
     g.runDir=dir; g.modelName="group";
-    auto settings=g.settings.snapshot(); settings.threadMove=true; settings.crossClass=0; g.settings.replace(settings);
+    auto settings=g.settings.snapshot(); settings.crossClass=0; g.settings.replace(settings);
     aim_profiles::Config config; config.profiles[0].lockRange=640; config.profiles[0].centerRange=0;
     g.aimProfiles.replace(config);
     g.classEnabled[0]=true;g.classColor[0]=1;g.showImg=true;g.captureRunning=true;g_frameSeq=1;
@@ -487,7 +506,7 @@ int main() {
     frameIndex=0;observed.clear();observedWidths.clear();warmed.clear();liveFrame=false;g.engine=2;g.running=true;
     aimThread(2);
     assert((observedWidths==std::vector<int>{1920,1920,1920,1920,640,640,640,160,1920,1920}));
-    assert(g.nearestDist==500 && g.boxDx==500 && g.moveDx==185 && g.moveDy==0);
+    assert(g.nearestDist==500 && g.boxDx==500 && std::abs(g.moveDx - coefficient_move::calculate({500.,0.}, .618f).x) < .001 && g.moveDy==0);
     assert(g.boxes[0].x1==1410 && g.drawWidth==1920 && sent==0);
     for(int engine:{1,2,3}) {
         scenario={{0,false}};
@@ -509,7 +528,7 @@ int main() {
     scenario={{-500},{-500},{-500}};
     frameIndex=0;observed.clear();observedWidths.clear();liveFrame=false;g.engine=2;g.running=true;
     aimThread(2);
-    assert(g.nearestDist==500 && g.boxDx==-500 && g.moveDx==-185 && g.moveDy==0);
+    assert(g.nearestDist==500 && g.boxDx==-500 && std::abs(g.moveDx - coefficient_move::calculate({-500.,0.}, .618f).x) < .001 && g.moveDy==0);
     assert(g.boxes[0].x1==410 && g.drawWidth==1920 && sent==0);
     scenario={{0,false,true,100,100,true},{0,false},{0,false}};
     frameIndex=0;observed.clear();observedWidths.clear();liveFrame=false;g.running=true;
@@ -531,13 +550,13 @@ int main() {
         g.captureRunning=true;g.engine=engine;g.running=true;liveFrame=false;
         aimThread(engine);
         assert(alignedMovesX.size()==scenario.size());
-        for(int y:alignedMovesY) assert(std::abs(y)<=1); // No vertical kick on part changes.
+        for(double y:alignedMovesY) assert(std::abs(y)<=1); // No vertical kick on part changes.
         assert(alignedMovesX.back()==0 && alignedMovesY.back()==0); // Full loss stops immediately.
         if(amplitude==0)assert(alignedMovesX[41]==0); // Disabled retains the original dead zone.
         else assert(alignedMovesX[41]!=0); // Every enabled strength can cross the observed center.
-        const auto original=coefficient_move::calculate({-37.,0},config.profiles[0].moveFactor);
+        const auto original=coefficient_move::calculate({-37.5,0},config.profiles[0].moveFactor);
         if(amplitude==15) assert(alignedMovesX[15]<original.x);
-        if(amplitude==0) assert(alignedMovesX[15]==original.x);
+        if(amplitude==0) assert(std::abs(alignedMovesX[15]-original.x)<.001);
         for(int i:{20,30,60,70})
             assert(std::abs(alignedMovesY[i]-alignedMovesY[i-1])<=1);
         assert(sent==0);
@@ -591,5 +610,5 @@ int main() {
     }
     testAcquisitionMovement();
     std::filesystem::remove_all(dir);
-    std::cout<<"PASS production adaptive loop, first two consumed movements at triple gain and subsequent movements at base gain on all engines in inline/threaded modes, no device I/O\n";
+    std::cout<<"PASS production adaptive loop, configured movement factor on all engines with a separate consumer, no device I/O\n";
 }

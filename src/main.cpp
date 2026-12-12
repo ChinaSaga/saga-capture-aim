@@ -4,6 +4,7 @@
 #include "HumanTrajectory.h"
 #include "RuntimeLog.h"
 #include "CrashDiagnostics.h"
+#include "GpuPerformance.h"
 #include <onnxruntime_c_api.h>
 
 #include <cstdlib>
@@ -109,6 +110,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     } timerResolution;
     optMain();
     LOG("[02a] optMain 完成");
+    if (gpu_performance::enabled()) {
+        gpu_performance::ensureNvidiaProfile();
+        LOG("[GPU] Windows GPU scheduling class=%d", gpu_performance::prioritizeProcess());
+    }
 
     // ---------------- 临界区 ----------------
     InitializeCriticalSection(&g_frameLock);

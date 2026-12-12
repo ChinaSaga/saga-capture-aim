@@ -54,6 +54,10 @@ void RuntimeLibrary::ensure(bool parser) {
 #define TRT_CUDA_BIND(name) name = symbol<decltype(name)>(cuda_, #name)
         TRT_CUDA_BIND(cudaMalloc); TRT_CUDA_BIND(cudaFree); TRT_CUDA_BIND(cudaHostAlloc); TRT_CUDA_BIND(cudaFreeHost);
         TRT_CUDA_BIND(cudaMemcpyAsync); TRT_CUDA_BIND(cudaStreamCreateWithFlags); TRT_CUDA_BIND(cudaStreamSynchronize);
+        cudaDeviceGetStreamPriorityRange = reinterpret_cast<decltype(cudaDeviceGetStreamPriorityRange)>(
+            GetProcAddress(cuda_, "cudaDeviceGetStreamPriorityRange"));
+        cudaStreamCreateWithPriority = reinterpret_cast<decltype(cudaStreamCreateWithPriority)>(
+            GetProcAddress(cuda_, "cudaStreamCreateWithPriority"));
         TRT_CUDA_BIND(cudaStreamDestroy); TRT_CUDA_BIND(cudaSetDevice); TRT_CUDA_BIND(cudaGetDeviceCount); TRT_CUDA_BIND(cudaGetErrorString);
         TRT_CUDA_BIND(cudaStreamBeginCapture); TRT_CUDA_BIND(cudaStreamEndCapture); TRT_CUDA_BIND(cudaGraphInstantiate);
         TRT_CUDA_BIND(cudaGraphLaunch); TRT_CUDA_BIND(cudaGraphDestroy); TRT_CUDA_BIND(cudaGraphExecDestroy);

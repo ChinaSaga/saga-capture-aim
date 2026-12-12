@@ -12,6 +12,8 @@
 #include <mutex>
 #include <condition_variable>
 #include "input-event-codes.h"
+#include "../include/catdevice.h"
+#include "km_protocol.h"
 
 #define AES_BLOCK_SIZE 16
 
@@ -209,7 +211,8 @@ public:
      * @param milliseconds 初始化盒子响应ACK超时时间 单位ms -1为无限等待
      * @return ErrorCode
      */
-    ErrorCode init(const std::string& box_ip, int box_port, const std::string& uuid, int milliseconds = 5000);
+    ErrorCode init(const std::string& box_ip, int box_port, const std::string& uuid,
+                   int milliseconds, cat::Protocol protocol);
 
     /**
      * 开启鼠键事件监听
@@ -345,6 +348,12 @@ private:
     std::array<char, 1024> buffer{};
 
     std::array<unsigned char, 16> m_key{};
+    cat::Protocol protocol_ = cat::Protocol::Km20;
+    uint32_t uuid_ = 0, sequence_ = 0, injectedButtons_ = 0;
+    cat::km::Keyboard injectedKeys_{};
+    std::mutex command_mutex;
+    ErrorCode sendKm(CmdData data, int milliseconds);
+    void kmReport(std::size_t length);
 
     MouseStateManager mouse_state;
     KeyStateManager keyboard_state;

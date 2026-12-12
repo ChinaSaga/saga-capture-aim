@@ -49,6 +49,7 @@ licenses/DirectML/
 mouse.bin
 mouse_data.csv
 人手数据.txt
+上一笔实测位移.csv
 mouse_data_test.csv
 人手数据/
 __pycache__/

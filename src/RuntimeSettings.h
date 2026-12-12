@@ -8,15 +8,13 @@
 struct RuntimeSettings {
     float conf = .55f, nms = .25f;
     int crossClass = 5;
-    int moveDelay = 5;
-    int initialMoveCount = 2;
-    int initialMoveMultiplier = 3;
+    int moveDelay = 6; // Trajectory segments, stored under the legacy key.
     float moveFactor = .618f; // Group 1 value, also used by the manual move test.
     int lockFreq = 100, delayFreq = 200;
     int crossBind[4]{}, triggerKey[4]{};
     int shotInterval = 80, adsTime = 350;
     float triggerRange = .66f;
-    bool threadMove = false, aimContinuous = true, autoShot = false;
+    bool aimContinuous = true, autoShot = false;
     bool crossTrigger = false, centerTrigger = false;
     bool type[10]{}, team1[10]{}, team2[10]{};
 };
@@ -46,18 +44,18 @@ public:
         return value_;
     }
     void replace(const RuntimeSettings& value) {
-        bool featureEnabled;
+        bool shotEnabled;
         {
             std::lock_guard lock(mutex_);
-            featureEnabled = (!value_.autoShot && value.autoShot) || (!value_.threadMove && value.threadMove);
+            shotEnabled = !value_.autoShot && value.autoShot;
             value_ = value;
             revision_.fetch_add(1, std::memory_order_release);
         }
-        if (featureEnabled) enabled_.notify_all();
+        if (shotEnabled) enabled_.notify_all();
     }
-    bool waitUntilEnabled(bool RuntimeSettings::*feature) {
+    bool waitUntilAutoShotEnabled() {
         std::unique_lock lock(mutex_);
-        enabled_.wait(lock, [&] { return stopped_ || value_.*feature; });
+        enabled_.wait(lock, [&] { return stopped_ || value_.autoShot; });
         return !stopped_;
     }
     void stopWaiters() {

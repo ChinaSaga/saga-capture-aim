@@ -1,5 +1,6 @@
 #pragma once
 #include "FilePaths.h"
+#include "YoloScores.h"
 
 // ============================================================================
 // YOLO Object Detection
@@ -86,20 +87,30 @@ public:
     const std::vector<Detection>& detectBorrowed(const cv::Mat& image,
                                                float confThreshold = 0.4f,
                                                float iouThreshold = 0.45f) {
-        // Optimized preprocessing with buffer reuse
-        cv::Size actualSize;
-        preprocessing::letterBoxToBlob(image, buffer_, inputChannels_, inputShape_, actualSize, isDynamicInputShape_);
-
-        // Create input tensor (uses pre-allocated blob)
-        if (tensorSize_ != actualSize || tensorData_ != buffer_.blob.data()) {
-            std::vector<int64_t> shape = {1, inputChannels_, actualSize.height, actualSize.width};
-            inputTensor_ = createInputTensor(buffer_.blob.data(), shape);
-            tensorSize_ = actualSize;
-            tensorData_ = buffer_.blob.data();
-        }
-
-        // Run inference
-        const auto& outputTensors = runInference(inputTensor_);
+        cv::Size actualSize = inputShape_;
+        const auto& outputTensors = [&]() -> const std::vector<Ort::Value>& {
+            if (packedInput_ && image.size() == inputShape_ && image.type() == CV_8UC3) {
+                try {
+                    auto& input = packedInput_->prepare(image.data, image.step);
+                    const auto& outputs = runInference(input);
+                    packedInput_->completed();
+                    return outputs;
+                } catch (const Ort::Exception& e) {
+                    // A provider can reject an external device tensor on the
+                    // first Run. Drain its queue, then retry this frame once.
+                    packedInput_.reset();
+                    std::cerr << "[WARNING] DirectML using host input: " << e.what() << std::endl;
+                }
+            }
+            preprocessing::letterBoxToBlob(image, buffer_, inputChannels_, inputShape_, actualSize, isDynamicInputShape_);
+            if (tensorSize_ != actualSize || tensorData_ != buffer_.blob.data()) {
+                std::vector<int64_t> shape = {1, inputChannels_, actualSize.height, actualSize.width};
+                inputTensor_ = createInputTensor(buffer_.blob.data(), shape);
+                tensorSize_ = actualSize;
+                tensorData_ = buffer_.blob.data();
+            }
+            return runInference(inputTensor_);
+        }();
 
         // Determine version if auto
         YOLOVersion effectiveVersion = version_;
@@ -275,17 +286,21 @@ protected:
 
         size_t d = 0;
 #if defined(__AVX2__)
+        if (numDetections >= 16 && simd::avx512().byteWord)
+            d = visitYoloFloatBlocks16<false>(rawOutput, numDetections, numClasses, confThreshold, appendCandidate);
         const __m256 threshold = _mm256_set1_ps(confThreshold);
         const auto appendBlock = [&](size_t base, __m256 bestScores, __m256i bestClasses) {
-            const unsigned accepted = static_cast<unsigned>(_mm256_movemask_ps(
+            unsigned accepted = static_cast<unsigned>(_mm256_movemask_ps(
                 _mm256_cmp_ps(bestScores, threshold, _CMP_GT_OQ)));
             if (!accepted) return;
             alignas(32) float scores[8];
             alignas(32) int classes[8];
             _mm256_store_ps(scores, bestScores);
             _mm256_store_si256(reinterpret_cast<__m256i*>(classes), bestClasses);
-            for (unsigned lane = 0; lane < 8; ++lane)
-                if (accepted & (1u << lane)) appendCandidate(base + lane, scores[lane], classes[lane]);
+            for (; accepted; accepted &= accepted - 1) {
+                const auto lane = std::countr_zero(accepted);
+                appendCandidate(base + lane, scores[lane], classes[lane]);
+            }
         };
         // Consume complete cache lines from each class row while four maxima
         // and winning class IDs remain in registers across the class scan.

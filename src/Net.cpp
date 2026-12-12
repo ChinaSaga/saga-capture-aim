@@ -110,7 +110,6 @@ static void bufStr(const char* name, std::string& v)
     g_webConfig[name] = (v == "true" || v == "false") && std::string(name) != "模型名称"
         ? v : "\"" + jsonEscape(v) + "\"";
     if (name == std::string("模型名称")) return;      // 原版：读了但不写回缓冲
-    if (name == std::string("移动延时")) return;
     g_outBuf += name;
     g_outBuf += "=";
     g_outBuf += v;
@@ -146,10 +145,14 @@ void configSyncAll(bool save)
     // Crosshair confidence is fixed at .36 in the inference path. Drop legacy
     // values on startup/preset import, and do not expose a writable web key.
     g_hash.erase("准星精度");
+    // Legacy presets cannot switch movement back onto the inference thread.
+    g_hash.erase("线程移动");
+    g_hash.erase("线程外移动");
 
     bufInt("本地端口", g.localPort);
     // Removed movement modes: old PID configurations now use their coefficient.
     g_hash.erase("移动方式"); g_hash.erase("Kp"); g_hash.erase("Ki");
+    g_hash.erase("初次拉枪次数"); g_hash.erase("初次拉枪倍率");
     bufInt("优先锁定", g.prioLock);
     bufInt("其次锁定", g.secondLock);
     bufInt("再次锁定", g.thirdLock);
@@ -204,7 +207,6 @@ void configSyncAll(bool save)
     }
     if (engineChanged) g.engineChanged.notify_all();
     bufStr("框内移动", g.moveInBox);
-    bufBool("线程移动", settings.threadMove);
     bufBool("自瞄连续按下", settings.aimContinuous);
     bufBool("自动截图", settings.autoShot);
     bufStr("吸附常驻", g.alwaysOn);
@@ -217,14 +219,15 @@ void configSyncAll(bool save)
     for (int i = 0; i < 10; ++i) { snprintf(k, sizeof(k), "team1type%d", i); bufBool(k, settings.team1[i]); }
     for (int i = 0; i < 10; ++i) { snprintf(k, sizeof(k), "team2type%d", i); bufBool(k, settings.team2[i]); }
 
+    // Older presets stored either 5/3/1 or the corresponding radio caption.
+    // Export the same numeric count to the file, web page and movement worker.
+    const auto storedSteps = hashGet("移动延时");
+    const int steps = storedSteps == "人类极限" ? 5 : storedSteps == "光速移动" ? 3 :
+        storedSteps == "一帧拉枪" ? 1 : config_value::integer(storedSteps);
+    const int currentSteps = steps == 1 || steps == 2 ? 2 : steps == 3 || steps == 4 ? 4 : 6;
+    hashSet("移动延时", std::to_string(currentSteps));
     bufInt("移动延时", settings.moveDelay);
-    const auto boundedInt = [&](const char* name, int& value, int fallback, int low, int high) {
-        hashSet(name, std::to_string(std::clamp(config_value::integer(hashGet(name), fallback), low, high)));
-        bufInt(name, value);
-    };
-    const RuntimeSettings defaults{};
-    boundedInt("初次拉枪次数", settings.initialMoveCount, defaults.initialMoveCount, 0, 3);
-    boundedInt("初次拉枪倍率", settings.initialMoveMultiplier, defaults.initialMoveMultiplier, 1, 4);
+    g_hash.erase("移动速度上限");
     bufFlt("置信度", settings.conf);
     bufFlt("交并比", settings.nms);
     bufFlt("扳机范围", settings.triggerRange);
@@ -301,6 +304,7 @@ void configSyncAll(bool save)
     g.aimProfiles.replace(profiles);
 
     g.settings.replace(settings);
+    g.moveWake.notify();
     if (save) configSaveFile();
 }
 
@@ -446,7 +450,7 @@ static void sendMissingWebPanel(SOCKET c)
     sendResponse(c, 404, ansiToUtf8(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
         "<title>网页不存在</title></head><body><h1>网页不存在</h1>"
-        "<p>请将 圣人视觉识别系统.html 放到 EXE 同目录，然后刷新此页面。</p>"
+        "<p>请将 圣人视觉调校台.html 放到 EXE 同目录，然后刷新此页面。</p>"
         "</body></html>"), "text/html; charset=utf-8");
 }
 
@@ -493,7 +497,7 @@ static void handleRequest(SOCKET c, const std::string& req)
     }
     // The panel is supplied alongside the EXE. Never fall back to an embedded
     // page or a different folder; stale browser tabs must not tune without it.
-    const auto panelPath = g.runDir / L"圣人视觉识别系统.html";
+    const auto panelPath = g.runDir / L"圣人视觉调校台.html";
     if (!fileExists(panelPath)) {
         sendMissingWebPanel(c);
         return;

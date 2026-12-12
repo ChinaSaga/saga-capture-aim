@@ -2,6 +2,7 @@
 // CPU-only regression for fused FP16 preprocessing and the TensorRT score scan.
 #include "preprocessing.hpp"
 #include "YoloScores.h"
+#include "NcnnPostprocess.h"
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -16,7 +17,8 @@ static void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 #pragma float_control(precise, on, push)
-static std::vector<Result> reference(const std::vector<float>& values, size_t count, int classes, float threshold) {
+static std::vector<Result> reference(const std::vector<float>& values, size_t count, int classes, float threshold,
+                                     bool finiteOnly = true) {
     std::vector<Result> result;
     for (size_t d = 0; d < count; ++d) {
         float best = values[4 * count + d];
@@ -26,7 +28,7 @@ static std::vector<Result> reference(const std::vector<float>& values, size_t co
                 best = values[(size_t(c) + 4) * count + d]; label = c;
             }
         const auto bits = std::bit_cast<uint32_t>(best);
-        if ((bits & 0x7f800000u) != 0x7f800000u && best > threshold)
+        if ((!finiteOnly || (bits & 0x7f800000u) != 0x7f800000u) && best > threshold)
             result.emplace_back(d, bits, label);
     }
     return result;
@@ -46,17 +48,57 @@ static void scores() {
                     values[i] = std::bit_cast<float>(edges[rng() % std::size(edges)]);
             for (float threshold : {-.1f, 0.f, .25f, .5f, 1.f}) {
                 std::vector<Result> actual;
-                forEachYoloCandidate(values.data(), count, classes, threshold,
-                    [&](size_t d, float s, int c) { actual.emplace_back(d, std::bit_cast<uint32_t>(s), c); });
+                auto append = [&](size_t d, float s, int c) { actual.emplace_back(d, std::bit_cast<uint32_t>(s), c); };
+                forEachYoloCandidate(values.data(), count, classes, threshold, append);
                 const auto expected = reference(values, count, classes, threshold);
                 if (actual != expected) {
                     std::cerr << "classes=" << classes << " count=" << count << " threshold=" << threshold << " actual=" << actual.size() << " expected=" << expected.size() << '\n';
                     require(false, "Score scan changed order, class or score bits");
                 }
+#if defined(__AVX2__)
+                if (count >= 16 && simd::avx512().byteWord) {
+                    actual.clear();
+                    const size_t end = visitYoloFloatBlocks16<false>(values.data(), count, classes, threshold, append);
+                    auto onnx = reference(values, count, classes, threshold, false);
+                    std::erase_if(onnx, [end](const Result& r) { return std::get<0>(r) >= end; });
+                    require(end == count / 16 * 16 && actual == onnx, "ONNX score blocks changed winners");
+                }
+#endif
                 ++cases;
             }
         }
     std::cout << "Score scan: " << cases << " cases match scalar reference, including tails, ties and nonfinite values.\n";
+}
+static void ncnnHalfOutput() {
+    std::mt19937 random(20261212);
+    NcnnPostprocess original, direct;
+    int checks = 0;
+    for (const int count : {1, 7, 8, 9, 31, 32, 33, 128, 8500, 34000}) {
+        for (const int classes : {1, 2, 9}) {
+            ncnn::Mat values(count, classes+4, size_t(2), 1), expanded;
+            auto* h = static_cast<uint16_t*>(values.data);
+            for (int i = 0; i < count; ++i) {
+                auto bits = [](float x) { return uint16_t(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x),0))); };
+                h[i] = bits(static_cast<float>(random()%700));
+                h[i+count] = bits(static_cast<float>(random()%700));
+                h[i+count*2] = bits(1.f + random()%96);
+                h[i+count*3] = bits(1.f + random()%96);
+                for (int c = 0; c < classes; ++c)
+                    h[i+(4+c)*count] = bits(i%13 == 0 ? .25f : (random()%16)*.0625f);
+            }
+            ncnn::Option opt;
+            opt.num_threads = 1;
+            ncnn::cast_float16_to_float32(values, expanded, opt);
+            for (float conf : {0.f, .25f, .9375f, 1.f}) {
+                DetectObject a[99]{}, b[99]{};
+                const int n = original.run(expanded,1.f,0,0,640,640,conf,.45f,a);
+                const int m = direct.runHalf(values,640,640,conf,.45f,b);
+                require(n >= 0 && n == m && !std::memcmp(a,b,sizeof(a)), "NCNN raw FP16 output mismatch");
+                ++checks;
+            }
+        }
+    }
+    std::cout << "PASS " << checks << " NCNN FP16 output comparisons with ties, exact thresholds and dense boxes\n";
 }
 static void pixels() {
     using yolos::preprocessing::InferenceBuffer;
@@ -209,6 +251,6 @@ static void benchmarkHalf() {
 }
 int main(int argc, char** argv) {
     try { if (argc == 2 && std::string_view(argv[1]) == "--bench-half") benchmarkHalf();
-          else { scores(); halfScores(); pixels(); } }
+          else { scores(); halfScores(); ncnnHalfOutput(); pixels(); } }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

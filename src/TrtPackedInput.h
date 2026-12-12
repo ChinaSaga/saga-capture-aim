@@ -82,12 +82,17 @@ public:
             library().cudaMalloc(&device_, bytes) != cudaSuccess) reset();
     }
     bool available() const { return device_ != nullptr; }
-    void enqueue(void* host, void* input, size_t bytes, cudaStream_t stream) {
+    bool enqueue(void* host, void* input, size_t bytes, cudaStream_t stream) {
         checkCuda(library().cudaMemcpyAsync(device_, host, bytes, cudaMemcpyHostToDevice, stream), "Upload packed BGR input");
         unsigned pixels = static_cast<unsigned>(bytes / 3);
         void* args[] = { &device_, &input, &pixels };
-        if (launch_(kernel_, (pixels + 255) / 256, 1, 1, 256, 1, 1, 0, stream, args, nullptr) != CUDA_SUCCESS)
-            throw std::runtime_error("Cannot launch packed BGR normalization");
+#ifdef SAGA_TRT_TEST
+        if (failLaunch) return false;
+#endif
+        return launch_(kernel_, (pixels + 255) / 256, 1, 1, 256, 1, 1, 0, stream, args, nullptr) == CUDA_SUCCESS;
     }
+#ifdef SAGA_TRT_TEST
+    bool failLaunch = false;
+#endif
 };
 }

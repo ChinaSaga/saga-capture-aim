@@ -9,6 +9,8 @@
 #include <opencv2/opencv.hpp>
 #include <immintrin.h>
 #include "net.h"
+#include "layer.h"
+#include "NcnnPackedInput.h"
 #include <vector>
 #include <algorithm>
 #include <string>
@@ -26,6 +28,8 @@ struct NcnnModel {
     int imgWH = 416;
     cv::Mat letterbox;
     ncnn::Mat input;
+    bool halfInput = false;
+    std::unique_ptr<NcnnPackedInput> packed;
     NcnnPostprocess postprocess;
     int inputIndex = -1, outputIndex = -1, last_nw = -1, last_nh = -1;
 };
@@ -145,6 +149,24 @@ namespace saga
             return -3;
         }
 
+        // A discrete Vulkan upload already casts the CPU buffer to half.
+        // Fuse this cast into the pixel pass only for a Vulkan first layer,
+        // and only when this NCNN build rounds every byte exactly like F16C.
+        const auto& net = *activeModel->net;
+        const auto& opt = net.opt;
+        const int consumer = blobs[activeModel->inputIndex].consumer;
+        if (opt.use_vulkan_compute && opt.use_fp16_storage && !opt.use_bf16_storage &&
+            !opt.use_bf16_packed && net.vulkan_device() && net.vulkan_device()->info.type() == 0 &&
+            consumer >= 0 && size_t(consumer) < net.layers().size() &&
+            net.layers()[consumer]->support_vulkan && net.layers()[consumer]->type == "Convolution") {
+            ncnn::Mat bytes(256), half;
+            for (int i = 0; i < 256; ++i) bytes[i] = i * (1.f / 255.f);
+            ncnn::cast_float32_to_float16(bytes, half, opt);
+            activeModel->halfInput = !half.empty();
+            for (int i = 0; i < 256 && activeModel->halfInput; ++i)
+                activeModel->halfInput = static_cast<const uint16_t*>(half.data)[i] == tensorPixel<uint16_t>(bytes[i]);
+        }
+
         // 重置尺寸标记，下次 detect 会重新预分配
         activeModel->postprocess.reset();
         activeModel->last_nw = -1;
@@ -153,6 +175,20 @@ namespace saga
         activeModel->imgWH = 416;
         if (expectedSize) activeModel->imgWH = expectedSize;
         parse_input_size(param_path, expectedSize);
+        const int side = activeModel->imgWH;
+        char packed[16]{};
+        if (activeModel->halfInput && side >= 320 && side <= 640 && side % 32 == 0 &&
+            !(GetEnvironmentVariableA("SAGA_NCNN_PACKED_INPUT",packed,sizeof(packed)) && !std::strcmp(packed,"0"))) {
+            try {
+                auto input = std::make_unique<NcnnPackedInput>(net.vulkan_device());
+                if (input->init(side,opt)) activeModel->packed = std::move(input);
+            } catch (const std::exception&) {
+                // Optional shader unavailable. The ordinary extractor still works.
+            }
+        }
+#ifdef SAGA_BENCH_CAPTURE
+        std::printf("NCNN half_input=%d packed=%d\n", activeModel->halfInput, bool(activeModel->packed));
+#endif
         if (expectedSize && activeModel->imgWH != expectedSize) throw std::runtime_error("NCNN dimensions do not match the numeric model filename");
         models.emplace(param_path, std::move(value));
         g_last_error = "";
@@ -215,6 +251,21 @@ int ncnnDetectBgr(const unsigned char* pixels, int width, int height, size_t str
         return -1;
     }
     try {
+    if (activeModel->packed && width == activeModel->imgWH && height == width) {
+        ncnn::Mat out;
+        bool ok = false;
+        try {
+            ok = activeModel->packed->run(pixels, stride, *activeModel->net,
+                activeModel->inputIndex, activeModel->outputIndex, out);
+        } catch (const std::exception&) {
+            // The optional Vulkan path must not prevent a normal extraction.
+        }
+        if (ok && out.elemsize == sizeof(uint16_t))
+            return activeModel->postprocess.runHalf(out,width,height,conf_thres,nms_thres,out_objects);
+        if (ok)
+            return activeModel->postprocess.run(out,1.f,0,0,width,height,conf_thres,nms_thres,out_objects);
+        activeModel->packed.reset();
+    }
     cv::Mat img(height, width, CV_8UC3, const_cast<unsigned char*>(pixels), stride);
         const int img_w = img.cols;
         const int img_h = img.rows;
@@ -227,7 +278,8 @@ int ncnnDetectBgr(const unsigned char* pixels, int width, int height, size_t str
         int pad_y = (activeModel->imgWH - nh) / 2;
 
         const bool tensorChanged = activeModel->input.w != activeModel->imgWH || activeModel->input.h != activeModel->imgWH || activeModel->input.c != 3;
-        activeModel->input.create(activeModel->imgWH, activeModel->imgWH, 3);
+        activeModel->input.create(activeModel->imgWH, activeModel->imgWH, 3, activeModel->halfInput ? 2u : 4u, 1);
+        if (activeModel->input.empty()) throw std::bad_alloc();
         if ((nw != activeModel->imgWH || nh != activeModel->imgWH) &&
             (tensorChanged || nw != activeModel->last_nw || nh != activeModel->last_nh)) {
             // Cache normalized padding in the tensor itself: unchanged gray
@@ -235,7 +287,10 @@ int ncnnDetectBgr(const unsigned char* pixels, int width, int height, size_t str
             // Keep the same rounded reciprocal multiply as the SIMD pixel
             // kernel. /fp:fast can fold constant 114/255 one ULP differently.
             volatile float paddingByte = 114.f;
-            activeModel->input.fill(paddingByte * (1.f / 255.f));
+            const float value = paddingByte * (1.f / 255.f);
+            if (activeModel->halfInput)
+                std::fill_n(static_cast<uint16_t*>(activeModel->input.data), activeModel->input.total(), tensorPixel<uint16_t>(value));
+            else activeModel->input.fill(value);
         }
         activeModel->last_nw = nw; activeModel->last_nh = nh;
 
@@ -245,10 +300,13 @@ int ncnnDetectBgr(const unsigned char* pixels, int width, int height, size_t str
             prepared = &activeModel->letterbox;
         }
         const int offset = pad_y * activeModel->imgWH + pad_x;
-        bgrToRgbPlanes(prepared->data, nw, nh, prepared->step,
-            static_cast<float*>(activeModel->input.channel(0)) + offset,
-            static_cast<float*>(activeModel->input.channel(1)) + offset,
-            static_cast<float*>(activeModel->input.channel(2)) + offset, activeModel->imgWH);
+        const auto convert = [&](auto* pixels) {
+            const size_t plane = activeModel->input.cstep;
+            bgrToRgbPlanes(prepared->data, nw, nh, prepared->step, pixels + offset,
+                pixels + plane + offset, pixels + 2*plane + offset, activeModel->imgWH);
+        };
+        if (activeModel->halfInput) convert(static_cast<uint16_t*>(activeModel->input.data));
+        else convert(static_cast<float*>(activeModel->input.data));
 
         ncnn::Extractor ex = activeModel->net->create_extractor();
         if (ex.input(activeModel->inputIndex, activeModel->input) != 0) return -3;

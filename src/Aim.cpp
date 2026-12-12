@@ -41,10 +41,48 @@ static RunTimer g_durTimer;       // 集_持续时间
 
 namespace {
 
+// Both the inference producer and the movement consumer reset this state under g_moveLock.
+coefficient_move::CommandAccumulator counts;
+std::uint64_t moveTargetRevision = 0; // Protected by g_moveLock, unlike the per-frame cancellation token.
+
+void resetMoveCounts() {
+    counts = {};
+    ++moveTargetRevision;
+    ++g.moveGeneration;
+}
+
 void clearPendingMove() {
     EnterCriticalSection(&g_moveLock);
     g.moveDx = g.moveDy = 0;
+    resetMoveCounts();
     LeaveCriticalSection(&g_moveLock);
+}
+
+void publishMove(coefficient_move::Point move, double gain, std::uint64_t token,
+                 std::uint64_t epoch, long long frameTime, bool sameTarget) {
+    EnterCriticalSection(&g_moveLock);
+    // The active model or profile may have changed during postprocessing.
+    // Do not overwrite an already published observation of the new session.
+    if (g.inferPaused || epoch != g.inferenceEpoch || token != g.aimProfiles.token()) {
+        LeaveCriticalSection(&g_moveLock);
+        return;
+    }
+    if (!sameTarget || g.moveProfileToken != token || g.moveEpoch != epoch ||
+        frameTime - g.moveFrameTime >= 125) {
+        resetMoveCounts();
+    } else {
+        // A newer observation supersedes unsent segments, even for the same
+        // target. Keep fractional counts across observations of that target.
+        ++g.moveGeneration;
+    }
+    g.moveDx = move.x;
+    g.moveDy = move.y;
+    g.moveGain = gain;
+    g.moveProfileToken = token;
+    g.moveEpoch = epoch;
+    g.moveFrameTime = frameTime;
+    LeaveCriticalSection(&g_moveLock);
+    g.moveWake.notify();
 }
 
 bool trackingDelayed(const RuntimeSettings& settings) {
@@ -64,48 +102,51 @@ bool trackingDelayed(const RuntimeSettings& settings) {
     }
     return false;
 }
-}
 
-void aimMoveOnce()
+// Only the movement worker consumes observations and updates the interval timers.
+void consumeMovement(const RuntimeSettings& settings)
 {
-    static std::mutex consumerMutex;
-    std::unique_lock consumer(consumerMutex, std::try_to_lock);
-    if (!consumer.owns_lock()) return;
-    static RuntimeSettingsStore::Reader settingsReader(g.settings);
-    const auto& settings = settingsReader.get();
     // Consume before device I/O: a new frame published during the trajectory
     // belongs to the next call and must never be erased after this move.
     EnterCriticalSection(&g_moveLock);
-    if (trackingDelayed(settings)) {
-        LeaveCriticalSection(&g_moveLock);
-        return;
-    }
     const auto now = nowMs();
     const bool valid = g.aimKeyDown && !g.inferPaused &&
         g.moveProfileToken == g.aimProfiles.token() && g.moveEpoch == g.inferenceEpoch &&
         now - g_lastFrameTime < 125 && now - g.moveFrameTime < 125;
-    const float fx = valid ? (float)g.moveDx : 0.f;
-    const float fy = valid ? (float)g.moveDy : 0.f;
-    g.moveDx = g.moveDy = 0;
-    if ((fx != 0 || fy != 0) && g.initialMovesConsumed < 3) ++g.initialMovesConsumed;
-    LeaveCriticalSection(&g_moveLock);
-    if (fx == 0 && fy == 0) return;
-
-    switch (settings.moveDelay)
-    {
-    case 10: trajMove10(fx, fy); break;
-    case 5:  trajMove5 (fx, fy); break;
-    case 3:  trajMove3 (fx, fy); break;
-    case 1:  makcuMove (fx, fy); break;
-    default: trajMove10(fx, fy); break;   // 没选择移动延时默认 10 次
+    if (!valid) {
+        resetMoveCounts();
+        g.moveDx = g.moveDy = 0;
     }
-    EnterCriticalSection(&g_moveLock);
-    g.moveDispatchedX+=static_cast<std::int64_t>(fx);
-    g.moveDispatchedY+=static_cast<std::int64_t>(fy);
-    ++g.moveDispatchSequence;
+    if (trackingDelayed(settings) || (g.moveDx == 0 && g.moveDy == 0)) {
+        LeaveCriticalSection(&g_moveLock);
+        return;
+    }
+    const coefficient_move::Point desired{g.moveDx, g.moveDy};
+    const double gain = g.moveGain;
+    const auto generation = g.moveGeneration.load();
+    const auto targetRevision = moveTargetRevision;
+    const auto command = counts.quantize(desired);
+    g.moveDx = g.moveDy = 0;
     LeaveCriticalSection(&g_moveLock);
+    if (command.x == 0 && command.y == 0) return;
 
+    const POINT sent = moveWithSteps(static_cast<float>(command.x), static_cast<float>(command.y),
+        settings.moveDelay, static_cast<float>(desired.x / gain),
+        static_cast<float>(desired.y / gain), static_cast<float>(gain), generation);
+    EnterCriticalSection(&g_moveLock);
+    if (sent.x || sent.y) {
+        g.moveDispatchedX += sent.x;
+        g.moveDispatchedY += sent.y;
+        ++g.moveDispatchSequence;
+    } else if (targetRevision == moveTargetRevision && std::abs(command.x) <= 1 && std::abs(command.y) <= 1) {
+        // Retry an unsent count with the next live observation. A long device
+        // delay must never build a queue of moves from old frames.
+        counts.remainder.x = std::clamp(counts.remainder.x + command.x, -1.0, 1.0);
+        counts.remainder.y = std::clamp(counts.remainder.y + command.y, -1.0, 1.0);
+    }
+    LeaveCriticalSection(&g_moveLock);
 }
+} // namespace
 
 // ============================================================================
 //  线程_鼠标移动
@@ -116,12 +157,12 @@ void mouseMoveThread()
     RuntimeSettingsStore::Reader settings(g.settings);
     while (g.running.load())
     {
-        if (!settings.get().threadMove) {
-            if (!g.settings.waitUntilEnabled(&RuntimeSettings::threadMove)) return;
-            continue;
-        }
-        aimMoveOnce();
-        sleepMs(1);
+        g.moveWake.arm();
+        const auto& current = settings.get();
+        consumeMovement(current);
+        // A configured interval still needs its timer tick. Otherwise wait
+        // until the next publication, settings update, shutdown or expiry.
+        g.moveWake.wait(current.delayFreq ? 1 : 125);
     }
 }
 
@@ -506,10 +547,12 @@ void aimThread(int engineWanted)
             EnterCriticalSection(&g_moveLock);
             const auto previousEpoch = inferenceEpoch;
             inferenceEpoch = ++g.inferenceEpoch;
-            if (centeredResize && g.moveEpoch == previousEpoch)
+            if (centeredResize && g.moveEpoch == previousEpoch) {
                 g.moveEpoch = inferenceEpoch;
-            else
+            } else {
+                resetMoveCounts();
                 g.moveDx = g.moveDy = 0;
+            }
             LeaveCriticalSection(&g_moveLock);
             lastInferenceEpoch = inferenceEpoch;
 
@@ -685,6 +728,8 @@ void aimThread(int engineWanted)
         int crossCount = 0;
         int centerX = roundToInt(frameWidth * 0.5);
         int centerY = roundToInt(frameSize * 0.5);
+        double moveCenterX = frameWidth * 0.5;
+        double moveCenterY = frameSize * 0.5;
 
         if (settings.crossClass > 0 && g.crossTrack.load())
         {
@@ -699,11 +744,15 @@ void aimThread(int engineWanted)
                     {
                         centerX = roundToInt(frameWidth * 0.5);
                         centerY = roundToInt(frameSize * 0.5);
+                        moveCenterX = frameWidth * 0.5;
+                        moveCenterY = frameSize * 0.5;
                         break;
                     }
                     // 原版：局_鼠标中心点X ＝ (x ＋ x ＋ 宽度) × 0.5，小数赋给整数型 → 四舍五入
                     centerX = roundToInt(((double)objs[i].x + objs[i].x + objs[i].width) * 0.5);
                     centerY = roundToInt(((double)objs[i].y + objs[i].y + objs[i].height) * 0.5);
+                    moveCenterX = (double)objs[i].x + (double)objs[i].width * 0.5;
+                    moveCenterY = (double)objs[i].y + (double)objs[i].height * 0.5;
                 }
             }
         }
@@ -728,23 +777,28 @@ void aimThread(int engineWanted)
 
             LockTarget t;
             t.category=cls;
+            t.moveX = (double)objs[i].x + (double)objs[i].width * 0.5 - moveCenterX;
+            t.moveY = (double)objs[i].y + (double)objs[i].height * 0.5 - moveCenterY;
             if (cls == profile.prioLock)
             {
                 if (profile.prioLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.prioLockPos - 50)) * 0.01);
                 if (profile.prioLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.prioLockPos - 50)) * 0.01);
                 t.lockType = 1;
+                t.moveY += (double)rh * (profile.prioLockPos - 50) * 0.01;
             }
             else if (cls == profile.secondLock)
             {
                 if (profile.secondLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.secondLockPos - 50)) * 0.01);
                 if (profile.secondLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.secondLockPos - 50)) * 0.01);
                 t.lockType = 2;
+                t.moveY += (double)rh * (profile.secondLockPos - 50) * 0.01;
             }
             else if (cls == profile.thirdLock)
             {
                 if (profile.thirdLockPos > 50) ty = roundToInt(ty + rh * std::fabs((double)(profile.thirdLockPos - 50)) * 0.01);
                 if (profile.thirdLockPos < 50) ty = roundToInt(ty - rh * std::fabs((double)(profile.thirdLockPos - 50)) * 0.01);
                 t.lockType = 3;
+                t.moveY += (double)rh * (profile.thirdLockPos - 50) * 0.01;
             }
             else
             {
@@ -765,6 +819,7 @@ void aimThread(int engineWanted)
         if (g.aimKeyDown.load() && idx != 0)
         {
             g.lastDetectTime = nowMs();
+            g.screenshotWake.notify();
         }
 
         // ---------------- 选靶：同人物聚类 + 锁定粘滞（逻辑在 AimLock.h）----------------
@@ -866,30 +921,19 @@ void aimThread(int engineWanted)
             }
             const bool inCenter = target->lockType == 1 &&
                 crossRatio > 0 && crossRatio <= (double)profile.centerRange / 100.0;
-            const bool newTarget = !hasMovementTarget || !picked.sameTarget;
             hasMovementTarget = true;
-            const coefficient_move::Point error{double(nearestX), double(nearestY)};
+            const coefficient_move::Point error{target->moveX, target->moveY};
             const auto compensation = motion.update(profile.speedCompensationX, profile.speedCompensationY,
                 error, lockMem, picked.sameTarget, observationTimeMs, measuredInferCost, dispatched, totals);
-            // Serialize gain selection with consumption of the previous frame.
-            EnterCriticalSection(&g_moveLock);
-            if (newTarget) g.initialMovesConsumed = 0;
             if (inCenter && !motion.leading()) {
-                g.moveDx = g.moveDy = 0;
-                LeaveCriticalSection(&g_moveLock);
+                clearPendingMove();
                 continue;
             }
 
-            const int multiplier = g.initialMovesConsumed < settings.initialMoveCount ? settings.initialMoveMultiplier : 1;
             const auto move = speed_compensation::calculate(error, profile.moveFactor, compensation,
-                motion.leadOffset(), motion.feedForward(), multiplier);
-            g.moveDx = static_cast<int>(move.x);
-            g.moveDy = static_cast<int>(move.y);
-            g.moveProfileToken = profileSnapshot.token;
-            g.moveEpoch = inferenceEpoch;
-            g.moveFrameTime = inputFrameTime;
-            LeaveCriticalSection(&g_moveLock);
-            if (!settings.threadMove) aimMoveOnce();
+                motion.leadOffset(), motion.feedForward());
+            publishMove(move, profile.moveFactor, profileSnapshot.token, inferenceEpoch,
+                        inputFrameTime, picked.sameTarget);
         }
 
 

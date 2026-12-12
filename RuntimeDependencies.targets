@@ -56,9 +56,9 @@
     <Copy SourceFiles="@(SagaOrtLicense)" DestinationFolder="$(TargetDir)licenses\ONNXRuntime" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(SagaTensorRtLicense)" DestinationFolder="$(TargetDir)licenses\TensorRT" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(SagaCudaLicense)" DestinationFolder="$(TargetDir)licenses\CUDA" SkipUnchangedFiles="true" />
-    <Error Condition="'$(MSBuildProjectName)' == 'SagaApp' and !Exists('$(MSBuildThisFileDirectory)web\圣人视觉识别系统.html')"
-           Text="Required web panel source is missing: web\圣人视觉识别系统.html" />
-    <Copy SourceFiles="$(MSBuildThisFileDirectory)web\圣人视觉识别系统.html" DestinationFolder="$(TargetDir)"
+    <Error Condition="'$(MSBuildProjectName)' == 'SagaApp' and !Exists('$(MSBuildThisFileDirectory)web\圣人视觉调校台.html')"
+           Text="Required web panel source is missing: web\圣人视觉调校台.html" />
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)web\圣人视觉调校台.html" DestinationFolder="$(TargetDir)"
           SkipUnchangedFiles="true" Condition="'$(MSBuildProjectName)' == 'SagaApp'" />
     <Message Importance="high" Text="x64 runtime DLLs copied to: $(TargetDir)" />
   </Target>

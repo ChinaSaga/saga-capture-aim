@@ -3,6 +3,8 @@
 #include "Inference.h"
 #include "TrtRuntime.h"
 #include "TrtPackedInput.h"
+#include "TrtPackedOutput.h"
+#include "GpuPerformance.h"
 #include "preprocessing.hpp"
 #include "nms.hpp"
 #include "YoloScores.h"
@@ -65,6 +67,7 @@ public:
         }
     } hostGraph, packedGraph;
     trt::PackedInput packedInput;
+    trt::PackedOutput packedOutput;
     bool usePacked = false;
     // Active graph is exposed by the existing diagnostic benchmarks.
     cudaGraphExec_t graphExec = nullptr;
@@ -126,6 +129,7 @@ public:
         hostGraph.destroy(api);
         packedGraph.destroy(api);
         packedInput.reset();
+        packedOutput.reset();
         if (completion) api.cudaEventDestroy(completion);
         if (profileStart) api.cudaEventDestroy(profileStart);
         if (profileEnd) api.cudaEventDestroy(profileEnd);
@@ -177,8 +181,16 @@ public:
         trt::checkCuda(api.cudaMalloc(&gpuInput, inputBytes), "Allocate input GPU buffer");
         trt::checkCuda(api.cudaMalloc(&gpuOutput, outputBytes), "Allocate output GPU buffer");
         trt::checkCuda(api.cudaHostAlloc(&cpuInput, inputBytes, cudaHostAllocDefault), "Allocate pinned input buffer");
-        trt::checkCuda(api.cudaHostAlloc(&cpuOutput, outputBytes, cudaHostAllocDefault), "Allocate pinned output buffer");
-        trt::checkCuda(api.cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "Create inference stream");
+        int lowest = 0, highest = 0;
+        const bool priorityStream = gpu_performance::enabled() && api.cudaDeviceGetStreamPriorityRange &&
+            api.cudaStreamCreateWithPriority &&
+            api.cudaDeviceGetStreamPriorityRange(&lowest, &highest) == cudaSuccess &&
+            api.cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, highest) == cudaSuccess;
+        if (!priorityStream)
+            trt::checkCuda(api.cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "Create inference stream");
+#ifdef SAGA_BENCH_CAPTURE
+        std::printf("CUDA stream priority=%d range=[%d,%d]\n",priorityStream ? highest : 0,highest,lowest);
+#endif
         if (!context->setTensorAddress(inName.c_str(), gpuInput) || !context->setTensorAddress(outName.c_str(), gpuOutput)) throw std::runtime_error("Cannot bind persistent TensorRT buffers");
         boxes.reserve(256); scores.reserve(256); labels.reserve(256); indices.reserve(99);
         char graphSetting[16]{};
@@ -186,8 +198,18 @@ public:
             GetEnvironmentVariableA("SAGA_TRT_CUDA_GRAPH", graphSetting, sizeof(graphSetting)) && !strcmp(graphSetting, "0");
         char packedSetting[16]{};
         const bool packedDisabled = GetEnvironmentVariableA("SAGA_TRT_PACKED_INPUT", packedSetting, sizeof(packedSetting)) && !strcmp(packedSetting, "0");
-        if (!packedDisabled && inputType == nvinfer1::DataType::kHALF && shape == cv::Size(640, 640))
+        if (!packedDisabled && inputType == nvinfer1::DataType::kHALF && shape.width == shape.height &&
+            shape.width >= 320 && shape.width <= 640 && shape.width % 32 == 0)
             packedInput.initialize(inputCount);
+        char outputSetting[16]{};
+        if (outputType == nvinfer1::DataType::kHALF &&
+            !(GetEnvironmentVariableA("SAGA_TRT_PACKED_OUTPUT", outputSetting, sizeof(outputSetting)) && !strcmp(outputSetting,"0")))
+            packedOutput.initialize(candidates,features-4);
+        if (!packedOutput.available())
+            trt::checkCuda(api.cudaHostAlloc(&cpuOutput, outputBytes, cudaHostAllocDefault), "Allocate pinned output buffer");
+#ifdef SAGA_BENCH_CAPTURE
+        std::printf("TRT input=%zu output=%zu features=%d packed=%d sparse=%d\n",inputBytes,outputBytes,features,packedInput.available(),packedOutput.available());
+#endif
         char blockingSetting[16]{};
         blockingSync = GetEnvironmentVariableA("SAGA_TRT_BLOCKING_SYNC", blockingSetting, sizeof(blockingSetting)) && !strcmp(blockingSetting, "1");
         // Default event synchronization spins for short, latency-sensitive
@@ -200,11 +222,41 @@ public:
             trt::checkCuda(api.cudaEventCreateWithFlags(&profileEnd, cudaEventDefault), "Create profiling end event");
         }
     }
-    void enqueueCopies() {
+    void prepareHost(const cv::Mat& image) {
+        cv::Size actual;
+        if (inputType == nvinfer1::DataType::kFLOAT)
+            yolos::preprocessing::letterBoxToBlob(image, preprocessing, 3, shape, actual, false,
+                std::span<float>(static_cast<float*>(cpuInput), inputCount));
+        else
+            yolos::preprocessing::letterBoxToBlob(image, preprocessing, 3, shape, actual, false,
+                std::span<uint16_t>(static_cast<uint16_t*>(cpuInput), inputCount));
+    }
+    void enqueueCopies(const cv::Mat* frame = nullptr) {
         auto& api = trt::library();
-        if (usePacked) packedInput.enqueue(cpuInput, gpuInput, inputCount, stream);
-        else trt::checkCuda(api.cudaMemcpyAsync(gpuInput, cpuInput, inputBytes, cudaMemcpyHostToDevice, stream), "Upload YOLO input");
+        // During capture only abandon the graph. Outside capture, a rejected
+        // optional kernel can fall back after outstanding work has drained.
+        if (usePacked && !packedInput.enqueue(cpuInput, gpuInput, inputCount, stream)) {
+            if (!frame) throw std::runtime_error("Cannot capture packed input");
+            trt::checkCuda(api.cudaStreamSynchronize(stream), "Drain packed input upload");
+            packedGraph.destroy(api);
+            packedInput.reset();
+            usePacked = false;
+            prepareHost(*frame);
+        }
+        if (!usePacked) trt::checkCuda(api.cudaMemcpyAsync(gpuInput, cpuInput, inputBytes, cudaMemcpyHostToDevice, stream), "Upload YOLO input");
         if (!context->enqueueV3(stream)) throw std::runtime_error("TensorRT inference failed: " + logger.error());
+        if (packedOutput.available()) {
+            if (packedOutput.enqueue(gpuOutput, stream)) return;
+            if (!frame) throw std::runtime_error("Cannot capture packed output");
+            trt::checkCuda(api.cudaStreamSynchronize(stream), "Drain inference before output fallback");
+            trt::checkCuda(api.cudaHostAlloc(&cpuOutput, outputBytes, cudaHostAllocDefault), "Allocate fallback output");
+            for (auto* graph : {&packedGraph, &hostGraph}) {
+                if (graph->executable) graph->attempted = false;
+                graph->destroy(api);
+            }
+            graphExec = nullptr;
+            packedOutput.reset();
+        }
         trt::checkCuda(api.cudaMemcpyAsync(cpuOutput, gpuOutput, outputBytes, cudaMemcpyDeviceToHost, stream), "Read YOLO output");
     }
     void captureGraph(Graph& state) {
@@ -231,11 +283,10 @@ public:
         using Clock = std::chrono::steady_clock;
         const bool profiling = profileStart != nullptr;
         const auto t0 = profiling ? Clock::now() : Clock::time_point{};
-        cv::Size actual;
         // Normalize directly into pinned input. FP16 uses the same FP32
         // multiply then round-to-nearest conversion, without a full scratch tensor.
         usePacked = packedInput.available() && image.type() == CV_8UC3 && image.size() == shape;
-        Graph& activeGraph = usePacked ? packedGraph : hostGraph;
+        if (packedOutput.available()) packedOutput.threshold(conf);
         if (usePacked) {
             // Reuse pinned input storage. The next letterbox must refill padding
             // because these BGR bytes overwrite the host-side planar tensor.
@@ -246,17 +297,13 @@ public:
                 for (int y = 0; y < shape.height; ++y)
                     std::memcpy(static_cast<unsigned char*>(cpuInput) + rowBytes * y, image.ptr(y), rowBytes);
             }
-        } else if (inputType == nvinfer1::DataType::kFLOAT)
-            yolos::preprocessing::letterBoxToBlob(image, preprocessing, 3, shape, actual, false,
-                std::span<float>(static_cast<float*>(cpuInput), inputCount));
-        else
-            yolos::preprocessing::letterBoxToBlob(image, preprocessing, 3, shape, actual, false,
-                std::span<uint16_t>(static_cast<uint16_t*>(cpuInput), inputCount));
+        } else prepareHost(image);
         auto& api = trt::library();
         const auto t1 = profiling ? Clock::now() : Clock::time_point{};
         if (profiling) trt::checkCuda(api.cudaEventRecord(profileStart, stream), "Record profiling start");
-        if (activeGraph.executable) trt::checkCuda(api.cudaGraphLaunch(activeGraph.executable, stream), "Launch YOLO CUDA graph");
-        else enqueueCopies();
+        const auto graph = usePacked ? packedGraph.executable : hostGraph.executable;
+        if (graph) trt::checkCuda(api.cudaGraphLaunch(graph, stream), "Launch YOLO CUDA graph");
+        else enqueueCopies(&image);
         if (profiling) trt::checkCuda(api.cudaEventRecord(profileEnd, stream), "Record profiling end");
         const auto t2 = profiling ? Clock::now() : Clock::time_point{};
         if (completion) {
@@ -266,6 +313,7 @@ public:
             trt::checkCuda(api.cudaEventSynchronize(completion), "Wait for YOLO completion");
         } else trt::checkCuda(api.cudaStreamSynchronize(stream), "Wait for YOLO inference");
         const auto t3 = profiling ? Clock::now() : Clock::time_point{};
+        Graph& activeGraph = usePacked ? packedGraph : hostGraph;
         if (!activeGraph.attempted) captureGraph(activeGraph);
         graphExec = activeGraph.executable;
         float scale, padX, padY; yolos::preprocessing::getScalePad(image.size(), shape, scale, padX, padY); const float inv = 1.f / scale;
@@ -281,7 +329,8 @@ public:
             box.width = std::clamp(int(w * inv), 1, image.cols - box.x); box.height = std::clamp(int(h * inv), 1, image.rows - box.y);
             boxes.push_back(box); scores.push_back(score); labels.push_back(label);
         };
-        if (outputType == nvinfer1::DataType::kHALF)
+        if (packedOutput.available()) packedOutput.visit(append);
+        else if (outputType == nvinfer1::DataType::kHALF)
             forEachYoloBox(static_cast<const uint16_t*>(cpuOutput), candidates, features - 4, conf, append);
         else
             forEachYoloBox(static_cast<const float*>(cpuOutput), candidates, features - 4, conf, append);

@@ -28,6 +28,45 @@ static ht::Sample referenceSample()
     return sample;
 }
 
+static void testRecordedSteps(const fs::path& directory)
+{
+    const auto csv = directory / L"步骤.csv";
+    const std::string row = R"csv( " +4, -3 " , "0,0","1,0","3,-1","2,-1","2,-1","5,-2","4,-1","4,-3","4,-2","4,-3" )csv";
+    const auto write = [&](const std::string& data) {
+        std::ofstream f(csv, std::ios::binary);
+        f << "\xef\xbb\xbf\r\n\t\r\n" << data;
+    };
+    write(row + "\r\n" + row);
+    const auto samples = ht::loadSamples(csv);
+    assert(samples.size() == 2 && samples[0].input[0] == 4 && samples[0].input[1] == -3);
+    const std::string header = "sample_row,step,dx_px,dy_px\n";
+    std::ostringstream output, missing;
+    assert(ht::writeRecordedSteps(csv, {4,-3}, output) == 2);
+    const int dx[] = {1,2,-1,0,3,-1,0,0,0}, dy[] = {0,-1,0,0,-1,1,-2,1,-1};
+    std::ostringstream expected;
+    expected << header;
+    for (int record : {3, 4}) for (int step = 0; step < 9; ++step)
+        expected << record << ',' << step + 1 << ',' << dx[step] << ',' << dy[step] << '\n';
+    assert(output.str() == expected.str());
+    assert(ht::writeRecordedSteps(csv, {-4,-3}, missing) == 0 && missing.str() == header);
+    for (const auto value : {"+-4", "++4", "+ 4", "2147483648", "-2147483649", "4.5"}) {
+        auto malformed = row;
+        malformed.replace(malformed.find("+4"), 2, value);
+        write(malformed);
+        bool rejected = false;
+        try { ht::loadSamples(csv); }
+        catch (const std::runtime_error& error) { rejected = std::string(error.what()).find(" 3 ") != std::string::npos; }
+        assert(rejected);
+    }
+    auto extreme = row;
+    extreme.replace(extreme.find("\"0,0\",\"1,0\""), 11, "\"-2147483648,0\",\"+2147483647,0\"");
+    write(extreme);
+    std::ostringstream largeStep;
+    assert(ht::writeRecordedSteps(csv, {4,-3}, largeStep) == 1);
+    assert(largeStep.str().find("3,1,4294967295,0\n") != std::string::npos);
+    puts("PASS: recorded CSV steps, repeated endpoints, exact signed integer differences and parse errors.");
+}
+
 static void testGradientAndAdam(const fs::path& directory)
 {
     ht::Network initial(42);
@@ -173,12 +212,20 @@ static void testNativeCollector(const fs::path& directory)
             assert(collector.count == previous && !collector.recording);
             click(collector.red);
             const ht::Point red = collector.red, blue = collector.blue;
-            for (int i = 1; i <= 24; ++i)
-                SendMessageW(collector.window, WM_MOUSEMOVE, 0,
-                    MAKELPARAM(red.x + (blue.x - red.x) * i / 24, red.y + (blue.y - red.y) * i / 24));
+            std::ostringstream expected;
+            expected << "step,dx_px,dy_px\n";
+            ht::Point last = red;
+            for (int i = 1; i <= 24; ++i) {
+                const ht::Point next{red.x + (blue.x-red.x)*i/24, red.y + (blue.y-red.y)*i/24};
+                if (i < 24 || previous) SendMessageW(collector.window, WM_MOUSEMOVE, 0, MAKELPARAM(next.x, next.y));
+                expected << i << ',' << next.x - last.x << ',' << last.y - next.y << '\n';
+                last = next;
+            }
             click(blue);
             assert(collector.count == previous + 1 && !collector.recording);
             assert(ht::loadSamples(collector.csv).size() == (previous + 1) * 2);
+            SendMessageW(collector.window, WM_KEYDOWN, 'S', 0);
+            assert(file_io::read(directory / L"上一笔实测位移.csv") == expected.str());
             SendMessageW(collector.window, WM_KEYDOWN, VK_ESCAPE, 0);
         };
         assert(SetTimer(nullptr, 0, 200, onTimer));
@@ -233,6 +280,7 @@ int main()
     const auto directory = fs::temp_directory_path() /
         (L"saga-native-hand-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     fs::create_directory(directory);
+    testRecordedSteps(directory);
     testGradientAndAdam(directory);
     testCsvAndModel(directory);
     testModelReplacement(directory);

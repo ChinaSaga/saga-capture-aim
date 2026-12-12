@@ -2,7 +2,7 @@ param([switch]$Apply)
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent)).TrimEnd('\')
 $projectPrefix = $projectRoot + '\'
-foreach ($required in @('SagaApp.vcxproj', 'src\App.h', 'web\圣人视觉识别系统.html')) {
+foreach ($required in @('SagaApp.vcxproj', 'src\App.h', 'web\圣人视觉调校台.html')) {
     if (!(Test-Path -LiteralPath (Join-Path $projectRoot $required) -PathType Leaf)) {
         throw "Project marker missing: $required"
     }

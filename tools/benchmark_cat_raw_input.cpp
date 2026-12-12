@@ -34,7 +34,10 @@ int wmain(int argc,wchar_t** argv) {
  wchar_t ip[128]{},port[128]{},uuid[128]{};
  GetPrivateProfileStringW(L"CAT",L"IP",L"",ip,128,argv[1]);GetPrivateProfileStringW(L"CAT",L"Port",L"",port,128,argv[1]);GetPrivateProfileStringW(L"CAT",L"UUID",L"",uuid,128,argv[1]);
  auto ascii=[](const wchar_t* s){std::string r;while(*s)r.push_back(static_cast<char>(*s++));return r;};
- cat::Device device;auto result=device.connect(ascii(ip),_wtoi(port),ascii(uuid),1000);
+ wchar_t protocol[16]{};
+ GetPrivateProfileStringW(L"CAT",L"Protocol",L"2.0",protocol,16,argv[1]);
+ const auto mode = wcscmp(protocol,L"1.2")==0 ? cat::Protocol::Cat12 : cat::Protocol::Km20;
+ cat::Device device;auto result=device.connect(ascii(ip),_wtoi(port),ascii(uuid),1000,mode);
  if(result!=cat::ErrorCode::SUCCESS){printf("connect=%d\n",(int)result);return 3;}
  WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"CatRawInputBenchmark";RegisterClassW(&wc);
  HWND window=CreateWindowW(wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,wc.hInstance,nullptr);

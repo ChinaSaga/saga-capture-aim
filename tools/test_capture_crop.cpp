@@ -28,6 +28,7 @@ void optThread() { std::abort(); }
 bool sagaSetCapture(const char*, int, int, const char*, int, int, std::string&) { std::abort(); }
 void uiSetShowImg(bool) { std::abort(); }
 bool captureIsRunning() { std::abort(); }
+bool captureWaitSequence(unsigned long long&, unsigned) { std::abort(); }
 long long nowMs() { return GetTickCount64(); }
 void sleepMs(int) { std::abort(); }
 void inferPause(bool paused) {

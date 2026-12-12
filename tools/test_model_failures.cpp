@@ -36,7 +36,7 @@ bool fileExists(const std::filesystem::path& p) {
 std::string utf8ToAnsi(const std::string& value) { return value; }
 void makcuDown(int) { std::abort(); } void makcuUp(int) { std::abort(); }
 void makcuMove(float,float) { std::abort(); }
-void trajMove3(float,float) { std::abort(); } void trajMove5(float,float) { std::abort(); } void trajMove10(float,float) { std::abort(); }
+POINT moveWithSteps(float,float,int,float,float,float,std::uint64_t) { std::abort(); }
 long long nowMs() { return 1000; }
 void RunTimer::start() {} double RunTimer::ms() const { return 1; }
 double round2(double v) { return v; }

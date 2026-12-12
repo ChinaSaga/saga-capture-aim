@@ -6,6 +6,9 @@
 #include <iostream>
 #include <functional>
 #include <random>
+#include <thread>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "user32.lib")
 
@@ -19,6 +22,9 @@ static long long fakeNow = 1000;
 static CaptureFrame available;
 static unsigned long long availableSequence = 1;
 static std::function<void()> afterTick;
+static bool measureLatency = false;
+static bool acquired = false;
+static double acquiredMs = 0;
 namespace saga { void set_capture_log(void (*)(const char*)) { std::abort(); } }
 namespace runtime_log { void write(const char*, ...) { std::abort(); } }
 void canvasDrawCapture(const CaptureFrame&) { std::abort(); }
@@ -32,12 +38,14 @@ void inferPause(bool) { std::abort(); }
 bool captureIsRunning() { return false; }
 int captureSetRegion(int, int) { std::abort(); }
 void uiSetShowImg(bool) { std::abort(); }
-long long nowMs() { return fakeNow; }
+long long nowMs() { return measureLatency ? static_cast<long long>(GetTickCount64()) : fakeNow; }
 void sleepMs(int) { if (afterTick) afterTick(); else g.running = false; }
 bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned) {
     if (!available.owner || sequence == availableSequence) return false;
+    if (measureLatency) { acquired = true; acquiredMs = frameClockMs(); }
     frame = available; sequence = availableSequence; return true;
 }
+bool captureWaitSequence(unsigned long long&, unsigned) { std::abort(); }
 
 static std::vector<unsigned char> bmp(int width, bool bottomUp = false) {
     const size_t stride = (width * 3 + 3) & ~size_t(3);
@@ -68,8 +76,100 @@ static size_t files(const std::filesystem::path& path) {
     return std::distance(std::filesystem::directory_iterator(path), std::filesystem::directory_iterator{});
 }
 
-int main(int argc, char**) {
+// Optional controlled key-edge timing. The real production worker encodes
+// and writes each frame. Only the input source and key transition are fake.
+static void latencyTest(const std::filesystem::path& root) {
+    const bool timer = timeBeginPeriod(1) == TIMERR_NOERROR;
+    const auto completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    assert(completed);
+    std::vector<double> pickup, saved;
+    double start = 0;
+    g.runDir = root;
+    g.modelName = "latency";
+    auto settings = g.settings.snapshot();
+    settings.autoShot = true;
+    g.settings.replace(settings);
+    available = lease(bmp(640));
+    g.captureRunning = true;
+    g.aimKeyDown = false;
+    g.running = true;
+    measureLatency = true;
+    afterTick = [&] {
+        if (!acquired) return;
+        const auto end = frameClockMs();
+        acquired = false;
+        g.aimKeyDown = false;
+        pickup.push_back(acquiredMs-start);
+        saved.push_back(end-start);
+        SetEvent(completed);
+    };
+    std::thread worker([] {
+        screenshotLoop([](int ms, bool throttled) {
+            afterTick();
+            g.screenshotWake.wait(ms, throttled);
+        });
+    });
+    for (int i = 0; i < 85; ++i) {
+        Sleep(100 + (i*7)%23); // Vary the phase of the old polling interval.
+        ++availableSequence;
+        g.lastDetectTime = g_lastFrameTime = nowMs();
+        start = frameClockMs();
+        g.aimKeyDown = true;
+        g.screenshotWake.notify();
+        assert(WaitForSingleObject(completed, 2000) == WAIT_OBJECT_0);
+    }
+    g.running = false;
+    g.screenshotWake.stop();
+    worker.join();
+    if (timer) timeEndPeriod(1);
+    CloseHandle(completed);
+    afterTick = {};
+    measureLatency = false;
+    const auto dir = root / L"latency";
+    assert(files(dir) == saved.size());
+    for (const auto& file : std::filesystem::directory_iterator(dir))
+        assert(file.file_size() && file.path().extension() == L".jpg" && DeleteFileW(file.path().c_str()));
+    auto print = [](const char* label, std::vector<double>& samples) {
+        samples.erase(samples.begin(), samples.begin()+5);
+        std::sort(samples.begin(),samples.end());
+        std::printf("%s samples=%zu p50=%.4f p95=%.4f ms\n",label,samples.size(),
+            samples[samples.size()/2],samples[(samples.size()-1)*95/100]);
+    };
+    print("trigger_to_acquire",pickup);
+    print("trigger_to_save",saved);
+}
+
+int main(int argc, char** argv) {
     _set_error_mode(_OUT_TO_STDERR);
+    if (argc == 2 && std::string_view(argv[1]) == "--latency") {
+        const auto root = file_paths::executableDirectory() /
+            (L"screenshot-latency-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        assert(std::filesystem::create_directory(root));
+        latencyTest(root);
+        return 0;
+    }
+    {
+        WorkerWake wake;
+        wake.notify(); // No stale signal before arming.
+        wake.arm();
+        assert(!wake.wait(0));
+        wake.arm();
+        wake.notify(); // Eligibility changed before entering the wait.
+        assert(wake.wait(0));
+        for (int i = 0; i < 20; ++i) {
+            wake.arm();
+            std::thread producer([&] { wake.notify(); wake.notify(); });
+            assert(wake.wait(2000));
+            producer.join();
+            wake.arm();
+            assert(!wake.wait(0));
+        }
+        wake.arm();
+        wake.notify();
+        assert(!wake.wait(0, true)); // Detection cannot bypass the throttle.
+        wake.stop();
+        assert(wake.wait(0, true));  // Shutdown can.
+    }
     InitializeCriticalSection(&g_frameLock);
     const auto root = file_paths::executableDirectory() /
         (L"screenshot-test-中文-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -141,7 +241,8 @@ int main(int argc, char**) {
             if (tick == 6) { g.aimKeyDown = false; ++availableSequence; ++g_frameSeq; }
             if (tick == 7) g.running = false;
         };
-        g.running = true; frameThreadShotSave();
+        g.running = true;
+        screenshotLoop([](int ms, bool) { g.screenshotWake.cancel(); sleepMs(ms); });
         for (const auto& file : std::filesystem::directory_iterator(output)) assert(read(file.path()) == jpeg);
     }
     afterTick = {};

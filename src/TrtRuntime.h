@@ -25,6 +25,8 @@ public:
     decltype(&::cudaFreeHost) cudaFreeHost = nullptr;
     decltype(&::cudaMemcpyAsync) cudaMemcpyAsync = nullptr;
     decltype(&::cudaStreamCreateWithFlags) cudaStreamCreateWithFlags = nullptr;
+    decltype(&::cudaDeviceGetStreamPriorityRange) cudaDeviceGetStreamPriorityRange = nullptr;
+    decltype(&::cudaStreamCreateWithPriority) cudaStreamCreateWithPriority = nullptr;
     decltype(&::cudaStreamSynchronize) cudaStreamSynchronize = nullptr;
     decltype(&::cudaStreamDestroy) cudaStreamDestroy = nullptr;
     decltype(&::cudaSetDevice) cudaSetDevice = nullptr;

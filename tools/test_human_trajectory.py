@@ -36,6 +36,18 @@ class TrajectoryTest(unittest.TestCase):
     def record(self):
         return collector.save_to_csv([(100 + i * 3, 100 + i) for i in range(25)], self.csv_path)
 
+    def test_observed_steps(self):
+        destination = self.directory / '上一笔实测位移.csv'
+        with self.assertRaises(FileNotFoundError):
+            collector.save_observed_steps([(0, 0), (1, 2)], self.directory / 'missing' / destination.name)
+        self.assertFalse(collector.save_observed_steps([(1, 2)], destination))
+        self.assertFalse(destination.exists())
+        points = [(100, 100), (102, 99), (102, 99), (99, 103)]
+        self.assertTrue(collector.save_observed_steps(points, destination))
+        self.assertEqual(destination.read_bytes(), b'step,dx_px,dy_px\n1,2,1\n2,0,0\n3,-3,-4\n')
+        self.assertTrue(collector.save_observed_steps(points[:2], destination))
+        self.assertEqual(destination.read_bytes(), b'step,dx_px,dy_px\n1,2,1\n')
+
     def test_append_and_training_contract(self):
         import pandas as pd
         import torch
@@ -142,6 +154,12 @@ class TrajectoryTest(unittest.TestCase):
                 self.assertEqual(app.n, 1)
                 self.assertFalse(app.recording)
                 self.assertEqual(len(self.csv_path.read_text().splitlines()), 2)
+                root.event_generate('<KeyRelease-s>')
+                with (self.directory / '上一笔实测位移.csv').open(encoding='utf-8', newline='') as exported:
+                    steps = list(csv.DictReader(exported))
+                self.assertEqual(len(steps), len(app.last_recording) - 1)
+                self.assertEqual(sum(int(step['dx_px']) for step in steps), bx - x)
+                self.assertEqual(sum(int(step['dy_px']) for step in steps), y - by)
                 root.event_generate('<Escape>')
             except BaseException as error:
                 failures.append(error)

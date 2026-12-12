@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const html = fs.readFileSync(path.join(__dirname, '../web/圣人视觉识别系统.html'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../web/圣人视觉调校台.html'), 'utf8');
 const pending = [], timeouts = new Map(), events = {}, intervals = [];
 let timer = 0;
 const fps = {textContent: '', title: ''};

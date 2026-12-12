@@ -60,14 +60,17 @@ TensorRT 模型与生成时的显卡和运行环境有关。换显卡、换电�
 | SAGA_TRT_BLOCKING_SYNC=1 | 阻塞等待 GPU，以降低 CPU 活动；可能增加延迟 |
 | SAGA_TRT_CUDA_GRAPH=0 | 关闭 CUDA Graph，使用普通提交路径 |
 | SAGA_TRT_PACKED_INPUT=0 | 使用 CPU 完成输入归一化，便于与 GPU 预处理作同机对照 |
+| SAGA_TRT_PACKED_OUTPUT=0 | 恢复完整输出张量回传和 CPU 置信度筛选 |
 | SAGA_TRT_POWER_PROFILE=0 | 关闭同适配器 D3D11 电源配置辅助设备 |
 | SAGA_TRT_PROFILE=1 | 开启阶段计时，主程序每 5 秒写性能摘要 |
 
+FP16 方形模型在 320 到 640 的 32 倍数档位支持同尺寸 BGR 直接上传。输入需要缩放或填边时仍走 CPU 预处理。FP16 输出在 1024 到 65536 个候选、1 到 128 类时可由 GPU 按当帧阈值筛选，再由 CPU 按原顺序读取结果并执行 NMS。初始化时无法使用对应内核则保留常规路径。
+
 这些变量在引擎创建时读取，修改后重启程序或重新加载引擎。默认不逐帧写性能日志。变量只作用于继承该环境的进程；在同一 PowerShell 中移除相应 Env: 变量后重启即可恢复默认。
 
-显卡轻负载降频可能增加推理延迟。可按需在 NVIDIA 控制面板为本程序配置“优先最高性能”；这会增加功耗，不是所有机器都需要。源码的 D3D11 辅助设备不提交绘图、不修改全局锁频。
+服务端默认请求 Windows 高 GPU 调度优先级和设备支持的最高 CUDA 流优先级。支持 NVAPI 时，启动时还会检查本程序的“优先最高性能”应用配置。本机已启用并回读验证。该选项会增加功耗，全局电源策略保持原值。
 
-可选 NVAPI 工具通过 tools/prepare_nvapi.ps1 和 NvPowerProfile.vcxproj 构建。工具仅管理自己的专用应用配置，tools/restore_nvidia_profile.ps1 可撤销这些应用配置。改变驱动配置前仍应保存所需的撤销数据。
+在启动前设置 `SAGA_GPU_MAX_PERFORMANCE=0` 可停用以上优先级请求和启动检查。已有驱动配置会保留，撤销步骤见[显卡性能设置与恢复](采集与推理性能实测.md#显卡性能设置与恢复)。`SAGA_TRT_POWER_PROFILE=0` 只控制 D3D11 辅助设备。可选 NVAPI 工具通过 `tools/prepare_nvapi.ps1` 和 `NvPowerProfile.vcxproj` 构建。
 
 ## 不接采集卡的验证
 

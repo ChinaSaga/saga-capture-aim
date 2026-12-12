@@ -8,7 +8,7 @@
             // Connect to the computer serving this page, including on the LAN.
             const apiEndpoint = location.origin + '/api';
         </script>
-        <title>视觉识别系统 · 调参面板</title>
+        <title>圣人视觉调校台</title>
         <style>
 :root {
     color-scheme: light;
@@ -196,6 +196,9 @@ select:disabled { opacity: .65; }
 .radio-card span { display: grid; place-items: center; min-height: 30px; padding: 5px 3px; color: var(--muted); font-size: 10px; font-weight: 500; white-space: nowrap; }
 .radio-card input:checked + span { background: var(--selected-bg); color: var(--primary-color); font-weight: 600; }
 .radio-card:focus-within { outline: 3px solid var(--focus-color); outline-offset: 2px; }
+@media (pointer: coarse) {
+    .radio-card span { min-height: 44px; }
+}
 #热键文本行 { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
 #热键文本显示 { display: block; width: 100%; padding: 6px 8px; border-radius: 6px; color: var(--primary-color); background: var(--soft-bg); font-size: 10px; line-height: 1.5; text-align: center; overflow-wrap: anywhere; }
 .model-tools { display: flex; align-items: center; gap: 7px; margin-top: 8px; }
@@ -756,7 +759,7 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             <header class="app-header">
                 <div class="brand">
                     <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3H4a1 1 0 0 0-1 1v4m13-5h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m8 0h4a1 1 0 0 0 1-1v-4"/><circle cx="12" cy="12" r="4"/><path d="M12 6v3m0 6v3M6 12h3m6 0h3"/></svg></div>
-                    <div><div class="eyebrow">SAGA / CONTROL PANEL</div><h1>视觉识别系统</h1></div>
+                    <div><div class="eyebrow">SAGA / CONTROL PANEL</div><h1>圣人视觉调校台</h1></div>
                 </div>
                 <div class="header-tools"><span class="precision-hint">拖动粗调 · 数字 / ± 精调</span><div id="推理帧率" aria-live="polite">正在读取推理状态…</div></div>
             </header>
@@ -791,21 +794,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                                 <span class="value-display" id="交并比显示">50</span>
                             </div>
                         </div>
-                        <!-- 线程移动鼠标 -->
-                        <div class="control-row special-move-row">
-                            <strong>
-                                <div class="control-label multi-label">
-                                    <div class="main-title">线程移动鼠标</div>
-                                    <div class="sub-text">不占用推理速度</div>
-                                    <div class="sub-text">副机越好越不开</div>
-                                </div>
-                            </strong>
-                            <label class="special-toggle">
-                                <input type="checkbox" id="线程移动" name="线程移动">
-                                <span class="slider"></span>
-                                <span class="toggle-text">线程外移动</span>
-                            </label>
-                        </div>
                         <div class="move-mode-panel" id="移动系数面板">
                             <div class="mode-header"><span class="mode-label" id="移动系数组标题">移动系数</span><span class="profile-note" id="补偿配置组显示">热键配置 1</span></div>
                             <div class="mode-body">
@@ -827,20 +815,7 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                                         <button type="button" onclick="减少移动系数()">-</button>
                                     </div>
                                 </div>
-                                <p class="profile-note">X/Y 补偿与系数随热键分别保存，可按倍镜调整。</p>
-                            </div>
-                        </div>
-                        <div class="move-mode-panel" id="初次拉枪面板">
-                            <div class="mode-header"><span class="mode-label">初次拉枪</span><span class="profile-note">全局设置</span></div>
-                            <div class="mode-body">
-                                <div class="control-row">
-                                    <label class="control-label" for="初次拉枪次数">移动次数</label>
-                                    <div class="slider-container"><input type="range" id="初次拉枪次数" min="0" max="3" step="1" value="2"><span class="value-display" id="初次拉枪次数显示">2</span></div>
-                                </div>
-                                <div class="control-row">
-                                    <label class="control-label" for="初次拉枪倍率">移动倍率</label>
-                                    <div class="slider-container"><input type="range" id="初次拉枪倍率" min="1" max="4" step="1" value="3"><span class="value-display" id="初次拉枪倍率显示">3</span></div>
-                                </div>
+                                <p class="profile-note">X/Y 补偿与系数随热键分别保存。</p>
                             </div>
                         </div>
                     </div>
@@ -2887,13 +2862,14 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                     </div>
                     <div class="control-item">
                         <div class="control-row">
-                            <span class="control-label">移动延时:</span>
-                            <div class="radio-group" id="移动延时">
-                                <label class="radio-card"><input type="radio" name="moveDelay" value="5"><span>人类极限</span></label>
-                                <label class="radio-card"><input type="radio" name="moveDelay" value="3"><span>光速移动</span></label>
-                                <label class="radio-card"><input type="radio" name="moveDelay" value="1"><span>一帧拉枪</span></label>
+                            <span class="control-label" id="movement-feel-label">移动手感</span>
+                            <div class="radio-group" id="移动延时" role="radiogroup" aria-labelledby="movement-feel-label">
+                                <label class="radio-card"><input type="radio" name="moveDelay" value="6"><span>正常 · 6 次</span></label>
+                                <label class="radio-card"><input type="radio" name="moveDelay" value="4"><span>快速 · 4 次</span></label>
+                                <label class="radio-card"><input type="radio" name="moveDelay" value="2"><span>极速 · 2 次</span></label>
                             </div>
                         </div>
+                        <p class="profile-note">正常、快速、极速将一次更新的移动分为 6、4、2 步。</p>
                     </div>
                 </section>
             </div>
@@ -3058,7 +3034,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
                 element.dispatchEvent(new Event('profilechange'));
             });
             document.getElementById('always-on-row').hidden = group !== 0;
-            document.getElementById('初次拉枪面板').hidden = group !== 0;
             document.getElementById('heading-target').textContent = '目标锁定' + (group + 1);
             document.getElementById('补偿配置组显示').textContent = '热键配置 ' + (group + 1);
             document.getElementById('hotkey-profile-content').setAttribute('aria-labelledby', 'hotkey-tab-' + (group + 1));
@@ -3211,7 +3186,9 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             document.getElementById('延时频率').value = 延时频率;
             document.getElementById('延时频率显示').textContent = 延时频率;
 
-            const radio = document.querySelector(`input[name="moveDelay"][value="${移动延时}"]`);
+            const storedSteps = Number(window.移动延时);
+            const movementSteps = [1, 2].includes(storedSteps) ? 2 : [3, 4].includes(storedSteps) ? 4 : 6;
+            const radio = document.querySelector(`input[name="moveDelay"][value="${movementSteps}"]`);
             if (radio) radio.checked = true;
 
             document.getElementById('自瞄主键').value = 自瞄主键;
@@ -3248,25 +3225,12 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             document.getElementById('开枪间隔').value = 开枪间隔;
             document.getElementById('开枪间隔显示').textContent = 开枪间隔 + "ms";
             document.getElementById('框内移动').checked = 框内移动;
-            document.getElementById('线程移动').checked = 线程移动;
             document.getElementById('自动截图').checked = 自动截图;
             document.getElementById('吸附常驻').checked = 吸附常驻;
             document.getElementById('自瞄连续按下').checked = 自瞄连续按下;
 
             initSliders();
             initSpeedCompensation();
-            for (const key of ['初次拉枪次数', '初次拉枪倍率']) {
-                const input = document.getElementById(key);
-                const display = document.getElementById(key + '显示');
-                const saved = window[key];
-                if (typeof saved === 'number' && Number.isInteger(saved)) input.value = saved;
-                display.textContent = input.value;
-                input.addEventListener('input', () => {
-                    display.textContent = input.value;
-                    window[key] = Number(input.value);
-                    发送消息给服务器(key, window[key]);
-                });
-            }
             initPrecisionControls();
             初始化热键配置();
 
@@ -3597,6 +3561,7 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             document.querySelectorAll('input[name="moveDelay"]').forEach(el => {
                 el.addEventListener('change', function() {
                     if (this.checked) {
+                        window.移动延时 = Number(this.value);
                         发送消息给服务器("移动延时", this.value);
                     }
                 });
@@ -3670,9 +3635,6 @@ select:has(option[value="0"]) option:disabled { color: var(--disabled-text); }
             });
             document.getElementById('吸附常驻').addEventListener('change', function() {
                 发送消息给服务器('吸附常驻', this.checked);
-            });
-            document.getElementById('线程移动').addEventListener('change', function() {
-                发送消息给服务器('线程移动', this.checked);
             });
             document.getElementById('自动截图').addEventListener('change', function() {
                 发送消息给服务器('自动截图', this.checked);

@@ -3,8 +3,10 @@
 #include "CatSettings.h"
 #include "RuntimeLog.h"
 #include "Makcu/cat/include/catdevice.h"
+#include "Makcu/cat/src/km_protocol.h"
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <array>
 #include <bitset>
@@ -15,6 +17,10 @@ namespace {
 struct CatSession {
     cat::Device device;
     std::atomic<bool> online{true};
+    bool legacy12 = false;
+    bool supportsKey(int code) const {
+        return code > 0 && code < 128 && (legacy12 || cat::km::usage[code] != 0);
+    }
 };
 std::atomic<std::shared_ptr<CatSession>> activeCat;
 std::atomic<unsigned long long> routeGeneration{0};
@@ -29,6 +35,8 @@ int repeatKey = 0; // Linux code; protected by routeMutex.
 bool repeatHeld = false;
 ULONGLONG repeatDue = 0;
 std::atomic<bool> keyboardStopped{false};
+std::mutex keyboardWakeMutex;
+std::condition_variable keyboardWake;
 void releaseRepeat(const std::shared_ptr<CatSession>& session) {
     if (repeatHeld && session && session->device.keyUp(static_cast<uint16_t>(repeatKey)) != cat::ErrorCode::SUCCESS) {
         pendingKeyboardReleases.set(repeatKey);
@@ -40,16 +48,16 @@ void releaseRepeat(const std::shared_ptr<CatSession>& session) {
 }
 
 // One transition per tick, without catching up missed presses after network delays.
-void keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
+bool keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
     std::lock_guard<std::mutex> route(routeMutex);
     const auto session = activeCat.load();
     const int selected = g.rangePressKey.load();
     const int wanted = !keyboardStopped && g.running && g.rangePressActive &&
-        session && session->online && selected > 1000 && selected <= 1127 ? selected - 1000 : 0;
+        session && session->online && selected > 1000 && session->supportsKey(selected - 1000) ? selected - 1000 : 0;
     if (repeatKey != wanted || (session && !session->online)) releaseRepeat(session);
-    if (!wanted || !session->online) return;
+    if (!wanted || !session->online) return false;
     if (!repeatKey) repeatKey = wanted;
-    if (now < repeatDue) return;
+    if (now < repeatDue) return true;
     if (repeatHeld) {
         releaseRepeat(session);
         if (session->online) { repeatKey = wanted; repeatDue = GetTickCount64() + gapMs; }
@@ -60,12 +68,21 @@ void keyboardTick(ULONGLONG now, int holdMs, int gapMs) {
             session->online = false;
         repeatDue = GetTickCount64() + holdMs;
     }
+    return true;
 }
 void keyboardWorker() {
     std::mt19937 random(std::random_device{}());
     std::uniform_int_distribution<int> hold(35, 65), gap(55, 95);
+    bool repeatPending = false;
     while (g.running && !keyboardStopped) {
-        keyboardTick(GetTickCount64(), hold(random), gap(random));
+        if (!repeatPending && !g.rangePressActive) {
+            std::unique_lock lock(keyboardWakeMutex);
+            keyboardWake.wait(lock, [] {
+                return g.rangePressActive.load() || keyboardStopped.load() || !g.running.load();
+            });
+            continue;
+        }
+        repeatPending = keyboardTick(GetTickCount64(), hold(random), gap(random));
         Sleep(5);
     }
     boxStopKeyboard();
@@ -104,6 +121,9 @@ void switchRoute(std::shared_ptr<CatSession> next) {
     releaseInjected(old);
     if (next) {
         for (int code = 1; code < 128; ++code) if (pendingKeyboardReleases.test(code)) {
+            // A legacy release may have no KM representation. Retain it
+            // for a compatible session without blocking this connection.
+            if (!next->supportsKey(code)) continue;
             if (next->device.keyUp(static_cast<uint16_t>(code)) != cat::ErrorCode::SUCCESS) {
                 next.reset();
                 break;
@@ -125,6 +145,12 @@ void switchRoute(std::shared_ptr<CatSession> next) {
     if (old) old->online = false;
     activeCat.store(std::move(next));
     routeGeneration.fetch_add(1);
+    if (old) {
+        old->device.wakeInputWaiters();
+        // The KM monitor port belongs to the box. Retire it before the
+        // next handshake even if a reader still holds the old session.
+        if (!old->legacy12) old->device.stopMonitor();
+    }
     if (old || activeCat.load()) runtime_log::write("[hw] 控制设备切换为 %s", activeCat.load() ? "CAT" : "MAKCU（可用时）");
 }
 void catWorker() {
@@ -159,7 +185,9 @@ void catWorker() {
             catConnecting = true;
             try {
                 auto candidate = std::make_shared<CatSession>();
-                auto result = candidate->device.connect(config.ip, std::stoi(config.port), config.uuid, 300);
+                candidate->legacy12 = config.legacy12;
+                auto result = candidate->device.connect(config.ip, std::stoi(config.port), config.uuid, 300,
+                    config.legacy12 ? cat::Protocol::Cat12 : cat::Protocol::Km20);
                 if (result == cat::ErrorCode::SUCCESS) result = candidate->device.startMonitor(0, 300);
                 if (result == cat::ErrorCode::SUCCESS) {
                     lastFailure = -1;
@@ -180,7 +208,7 @@ void catWorker() {
     switchRoute(nullptr);
 }
 
-struct ConfigDialog { HWND fields[3]{}; CatSettings value; bool accepted = false; };
+struct ConfigDialog { HWND fields[3]{}, legacy{}; CatSettings value; bool accepted = false; };
 LRESULT CALLBACK configProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     auto* dialog = reinterpret_cast<ConfigDialog*>(GetWindowLongPtrA(h, GWLP_USERDATA));
     if (m == WM_NCCREATE) {
@@ -193,6 +221,7 @@ LRESULT CALLBACK configProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             char values[3][128]{};
             for (int i = 0; i < 3; ++i) GetWindowTextA(dialog->fields[i], values[i], 128);
             CatSettings next{values[0], values[1], values[2], true};
+            next.legacy12 = SendMessageA(dialog->legacy, BM_GETCHECK, 0, 0) == BST_CHECKED;
             if (!validCatSettings(next)) {
                 MessageBoxA(h, "请填写有效的 IPv4 地址、1～65535 的端口和 8 位十六进制 UUID。", "CAT 参数有误", MB_OK | MB_ICONWARNING);
                 return 0;
@@ -216,14 +245,16 @@ LRESULT CALLBACK configProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 void boxStart() {
-    char ip[128]{}, port[128]{}, uuid[128]{};
+    char ip[128]{}, port[128]{}, uuid[128]{}, protocol[16]{};
     const auto path = settingsPath();
     file_paths::profileString("CAT", "IP", "", ip, 128, path.c_str());
     file_paths::profileString("CAT", "Port", "", port, 128, path.c_str());
     file_paths::profileString("CAT", "UUID", "", uuid, 128, path.c_str());
+    file_paths::profileString("CAT", "Protocol", "2.0", protocol, 16, path.c_str());
     {
         std::lock_guard<std::mutex> lock(settingsMutex);
         settings = {ip, port, uuid, file_paths::profileInt("CAT", "Enabled", 0, path.c_str()) != 0};
+        settings.legacy12 = std::string_view(protocol) == "1.2";
         settings.enabled = settings.enabled && validCatSettings(settings);
         catConfigured = settings.enabled;
     }
@@ -231,8 +262,21 @@ void boxStart() {
     std::thread(keyboardWorker).detach();
 }
 
+void boxSetRangePressActive(bool active) {
+    if (g.rangePressActive.load() == active) return;
+    {
+        std::lock_guard lock(keyboardWakeMutex);
+        g.rangePressActive = active;
+    }
+    if (active) keyboardWake.notify_one();
+}
+
 void boxStopKeyboard() {
-    keyboardStopped = true;
+    {
+        std::lock_guard lock(keyboardWakeMutex);
+        keyboardStopped = true;
+    }
+    keyboardWake.notify_one();
     std::lock_guard<std::mutex> route(routeMutex);
     releaseRepeat(activeCat.load());
 }
@@ -246,7 +290,7 @@ void boxConfigure(HWND owner) {
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     RegisterClassA(&wc);
     HWND h = CreateWindowExA(WS_EX_DLGMODALFRAME, wc.lpszClassName, "CAT 网络盒子",
-        WS_CAPTION | WS_SYSMENU | WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 460, 285,
+        WS_CAPTION | WS_SYSMENU | WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 460, 313,
         owner, nullptr, wc.hInstance, &dialog);
     if (!h) return;
     auto control = [&](const char* cls, const char* text, DWORD style, int x, int y, int width, int id) {
@@ -262,10 +306,13 @@ void boxConfigure(HWND owner) {
         dialog.fields[i] = control("EDIT", values[i].c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 120, 18 + i * 42, 290, 10 + i);
         SendMessageA(dialog.fields[i], EM_SETLIMITTEXT, i == 0 ? 15 : i == 1 ? 5 : 8, 0);
     }
-    control("STATIC", "CAT 可用时优先；离线时自动使用 MAKCU。", 0, 20, 151, 410, 0);
-    control("BUTTON", "保存并连接", WS_TABSTOP | BS_DEFPUSHBUTTON, 20, 195, 125, IDOK);
-    control("BUTTON", "停用 CAT", WS_TABSTOP, 158, 195, 125, 3);
-    control("BUTTON", "取消", WS_TABSTOP, 295, 195, 115, IDCANCEL);
+    dialog.legacy = control("BUTTON", "使用旧版 CAT 1.2 UDP（默认 KM 2.0 UDP）",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 20, 144, 410, 13);
+    SendMessageA(dialog.legacy, BM_SETCHECK, dialog.value.legacy12 ? BST_CHECKED : BST_UNCHECKED, 0);
+    control("STATIC", "CAT 可用时优先，离线时自动使用 MAKCU。", 0, 20, 185, 410, 0);
+    control("BUTTON", "保存并连接", WS_TABSTOP | BS_DEFPUSHBUTTON, 20, 224, 125, IDOK);
+    control("BUTTON", "停用 CAT", WS_TABSTOP, 158, 224, 125, 3);
+    control("BUTTON", "取消", WS_TABSTOP, 295, 224, 115, IDCANCEL);
     EnableWindow(owner, FALSE);
     ShowWindow(h, SW_SHOW);
     SetFocus(dialog.fields[0]);
@@ -283,6 +330,7 @@ void boxConfigure(HWND owner) {
     bool saved = file_paths::writeProfile("CAT", "IP", dialog.value.ip.c_str(), path.c_str()) != 0;
     saved = (file_paths::writeProfile("CAT", "Port", dialog.value.port.c_str(), path.c_str()) != 0) && saved;
     saved = (file_paths::writeProfile("CAT", "UUID", dialog.value.uuid.c_str(), path.c_str()) != 0) && saved;
+    saved = (file_paths::writeProfile("CAT", "Protocol", dialog.value.legacy12 ? "1.2" : "2.0", path.c_str()) != 0) && saved;
     saved = (file_paths::writeProfile("CAT", "Enabled", dialog.value.enabled ? "1" : "0", path.c_str()) != 0) && saved;
     if (!saved) MessageBoxA(owner, "参数将在本次运行生效，但无法保存到程序目录。", "CAT 配置", MB_OK | MB_ICONWARNING);
     { std::lock_guard<std::mutex> lock(settingsMutex); settings = dialog.value; ++settingsVersion; catConfigured = settings.enabled; }
@@ -290,29 +338,30 @@ void boxConfigure(HWND owner) {
 
 const char* boxStatus() {
     auto session = activeCat.load();
-    if (session && session->online) return "CAT 已连接";
+    if (session && session->online) return session->legacy12 ? "CAT 1.2 已连接" : "CAT 2.0 已连接";
     if (saga::makcuIsConnected()) return catConfigured ? "MAKCU 已连接 · CAT 重试中" : "MAKCU 已连接";
     if (catConfigured) return catConnecting ? "CAT 连接中 · MAKCU 未连接" : "CAT 离线，自动重试 · MAKCU 未连接";
     return makcuStartupStatus();
 }
 
-void boxMove(int x, int y) {
+bool boxMove(int x, int y) {
     lastMoveNeedsDelay = false;
     const auto generation = routeGeneration.load();
     std::lock_guard<std::mutex> route(routeMutex);
     if (generation != routeGeneration.load()) {
-        return;
+        return false;
     }
     auto session = activeCat.load();
     if (!session) {
-        const bool accepted=saga::makcuMove(x,y)!=0;lastMoveNeedsDelay=true;
-        return;
+        lastMoveNeedsDelay = true;
+        return saga::makcuMove(x, y) != 0;
     }
     if (!session->online || x < -32768 || x > 32767 || y < -32768 || y > 32767) {
-        return;
+        return false;
     }
     const bool accepted=session->device.mouseMove(static_cast<int16_t>(x),static_cast<int16_t>(y))==cat::ErrorCode::SUCCESS;
     if(!accepted) session->online=false;
+    return accepted;
 }
 bool boxLastMoveNeedsDelay() { return lastMoveNeedsDelay; }
 void boxDown(int key) {
@@ -345,23 +394,26 @@ void boxUp(int key) {
 bool boxButtonState(int key) {
     const int index = buttonIndex(key);
     if (index < 0) return false;
+    const auto generation = routeGeneration.load();
+    if (auto session = activeCat.load()) {
+        // CAT reports already update local state asynchronously.
+        return session->online && session->device.isMouseButtonPressed(buttons[index]) &&
+            session->online && generation == routeGeneration.load();
+    }
     // Serialize only readers of this button, never device output. In particular,
     // concurrent web/camp reads must not queue duplicate Ferrum serial queries.
     auto& sample = buttonSamples[index];
     std::lock_guard<std::mutex> lock(sample.mutex);
-    const auto generation = routeGeneration.load();
-    auto session = activeCat.load();
-    const bool online = session ? session->online && session->device.isMonitoring() : saga::makcuIsConnected() != 0;
+    const bool online = generation == routeGeneration.load() && saga::makcuIsConnected();
     if (!online) { sample.valid = false; return false; }
     const auto now = std::chrono::steady_clock::now();
     if (sample.valid && sample.generation == generation && now - sample.sampledAt < buttonSampleAge)
         return generation == routeGeneration.load() && sample.pressed;
-    const bool pressed = session ? session->device.isMouseButtonPressed(buttons[index]) :
-        saga::makcuMouseButtonState(key) != 0;
+    const bool pressed = saga::makcuMouseButtonState(key) != 0;
     // A slow query may span a route change. Do not publish the previous route's
     // held key as a fresh sample for the new device.
     if (generation != routeGeneration.load() ||
-        (session ? !session->online || !session->device.isMonitoring() : !saga::makcuIsConnected())) {
+        !saga::makcuIsConnected()) {
         sample.valid = false;
         return false;
     }
@@ -380,7 +432,15 @@ bool boxKeyState(int key) {
     return boxButtonState(key);
 }
 
-BoxInputScan::BoxInputScan() : generation_(routeGeneration.load()) {}
+BoxInputScan::BoxInputScan() : generation_(routeGeneration.load()) {
+    if (auto session = activeCat.load()) inputRevision_ = session->device.inputRevision();
+}
+
+void BoxInputScan::waitWhileIdle() const {
+    auto session = activeCat.load();
+    if (!session || !session->online || generation_ != routeGeneration.load()) return;
+    session->device.waitForInputChange(inputRevision_, 48);
+}
 
 bool BoxInputScan::keyDown(int key) {
     const int index = key > 1000 && key <= 1127 ? key - 1000 + 4 : buttonIndex(key);

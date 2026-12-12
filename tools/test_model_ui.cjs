@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const page = fs.readFileSync(path.join(__dirname, '../web/圣人视觉识别系统.html'), 'utf8');
+const page = fs.readFileSync(path.join(__dirname, '../web/圣人视觉调校台.html'), 'utf8');
 for (const match of page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new vm.Script(match[1]);
 const elements = new Map();
 for (const name of ['模型名称', '模型列表状态', '配置读写状态', '模型实时范围', '模型加载状态', 'NCNN', 'ONNX', 'TensorRT']) {
@@ -31,6 +31,7 @@ for (const [data,expected] of [
 context.rangeData={'模型加载状态':'模型不可用，推理已停止'};
 vm.runInContext('更新实时截图(rangeData)',context);
 assert.equal(elements.get('模型加载状态').textContent,'模型不可用，推理已停止');
+for (const retired of ['准星精度','实际识别精度','精度自动补偿']) assert(!page.includes(retired));
 const refresh = () => vm.runInContext('刷新模型列表()', context);
 (async () => {
     response = { ok: false, status: 500, json: async () => ({ error: '拒绝访问 (5)', directory: 'C:\\Users\\用户😀\\Desktop\\模型数据' }) };

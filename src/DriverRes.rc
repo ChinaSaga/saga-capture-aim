@@ -6,7 +6,7 @@
 //            CH343SER.EXE -s2 -d<目标目录>
 //        （-s2 = 不显示任何界面。它会顺带启动 DRVSETUP64.exe，
 //          那是 WCH 的图形安装器 —— 我们用不到，pnputil 装 INF 更干净，
-//          所以解包后直接忽略它，见 .workbuddy\extract_driver.py）
+//          所以解包后直接忽略它，见 tools\extract_driver.py）
 //
 //  驱动版本 2.0.2025.03 / 2025-03-03，WHQL 签名
 //  （Microsoft Windows Hardware Compatibility Publisher），发布名 oem244.inf。

@@ -8,10 +8,12 @@
 #include <bitset>
 #include <cstdint>
 #include "aes_functions.h"
-#include <random>
 #include <atomic>
 #include <mutex>
+#include <condition_variable>
 #include "input-event-codes.h"
+#include "../include/catdevice.h"
+#include "km_protocol.h"
 
 #define AES_BLOCK_SIZE 16
 
@@ -209,7 +211,8 @@ public:
      * @param milliseconds 初始化盒子响应ACK超时时间 单位ms -1为无限等待
      * @return ErrorCode
      */
-    ErrorCode init(const std::string& box_ip, int box_port, const std::string& uuid, int milliseconds = 5000);
+    ErrorCode init(const std::string& box_ip, int box_port, const std::string& uuid,
+                   int milliseconds, cat::Protocol protocol);
 
     /**
      * 开启鼠键事件监听
@@ -281,6 +284,9 @@ public:
      * @return 按下true 释放false
      */
     bool isMousePressed(uint16_t code);
+    uint64_t inputRevision() const { return input_revision.load(std::memory_order_acquire); }
+    void waitForInputChange(uint64_t revision, int timeoutMs);
+    void wakeInputWaiters();
 
     /**
      * 监测键盘按键某个键是否按下
@@ -329,6 +335,8 @@ private:
     bool is_init = false;
     std::atomic<bool> is_monitor{false};
     std::mutex state_mutex;
+    std::atomic<uint64_t> input_revision{0};
+    std::condition_variable input_changed;
     asio::io_context read_io_context;
     asio::ip::udp::socket read_socket;
     asio::ip::udp::endpoint server_endpoint;
@@ -340,6 +348,12 @@ private:
     std::array<char, 1024> buffer{};
 
     std::array<unsigned char, 16> m_key{};
+    cat::Protocol protocol_ = cat::Protocol::Km20;
+    uint32_t uuid_ = 0, sequence_ = 0, injectedButtons_ = 0;
+    cat::km::Keyboard injectedKeys_{};
+    std::mutex command_mutex;
+    ErrorCode sendKm(CmdData data, int milliseconds);
+    void kmReport(std::size_t length);
 
     MouseStateManager mouse_state;
     KeyStateManager keyboard_state;
@@ -441,16 +455,6 @@ private:
         }
 
         return enc_key;
-    }
-
-    static void generateRandomIV(unsigned char* iv, size_t size) {
-        std::random_device rd;
-        std::mt19937 generator(rd());
-        std::uniform_int_distribution<int> distribution(0, 255);
-
-        for (size_t i = 0; i < size; ++i) {
-            iv[i] = static_cast<unsigned char>(distribution(generator));
-        }
     }
 };
 

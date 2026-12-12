@@ -17,14 +17,21 @@ $headers = @{
     'nvapi.h'='76BBB71107C1388134D41712BED56BB6D80EC426F9BB2C168E2D6941B90F16CA'
     'NvApiDriverSettings.h'='95FFDA903832840343A81189E052A0756774BD92E4B37F2DC49598D493F951D4'
 }
-foreach ($header in $headers.Keys) {
+foreach ($header in ($headers.Keys | Sort-Object { $_ -eq 'nvapi.h' })) {
     $destination = Join-Path $headersDir $header
     if (!(Test-Path -LiteralPath $destination) -or (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $headers[$header]) {
-        $curlArgs = @('-f','-sS','-L','--max-time','60','-o',$destination)
+        $stage = "$destination.$PID.part"
+        $curlArgs = @('-f','-sS','-L','--compressed','--retry','2','--max-time','90','-o',$stage)
         if ($Proxy) { $curlArgs += @('--proxy',$Proxy) }
         $curlArgs += "https://raw.githubusercontent.com/NVIDIA/nvapi/$revision/$header"
-        & curl.exe @curlArgs
-        if ($LASTEXITCODE -ne 0) { throw "NVAPI download failed: $header" }
+        try {
+            & curl.exe @curlArgs
+            if ($LASTEXITCODE -ne 0) { throw "NVAPI download failed: $header" }
+            if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $headers[$header]) { throw "NVAPI checksum mismatch: $header" }
+            Copy-Item -LiteralPath $stage -Destination $destination -Force
+        } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage }
+        }
     }
     if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $headers[$header]) { throw "NVAPI checksum mismatch: $header" }
 }

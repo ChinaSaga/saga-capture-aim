@@ -51,51 +51,29 @@ TensorRT 模型与生成时的显卡和运行环境有关。换显卡、换电�
 
 模型名只用于选择同名文件，不会把其它格式自动转换成 `.trt`。FP16 会有舍入差异，需要在自己的模型与画面上比较。
 
-## 实测结果与范围（2026-10-03）
+## 性能模式与排错
 
-本轮使用 RTX 4080 SUPER、NVIDIA 驱动 616.92；测试 GPU 以真实硬件标识确认。模型输入 416×416、9 类，将原 ONNX 自动转换为 FP16 后生成引擎。引擎优化生成约 87.40 秒，生成 21,450,748 字节的 `.trt` 文件；转换未改写原 ONNX。当前部署位置统一为“模型数据”文件夹，模型文件需自行放入。
+默认使用 CUDA Graph 和非阻塞事件等待，在读取结果前确保 GPU 已完成。FP16 与 ONNX 的结果可能存在舍入差异；局部推理耗时不能当成采集卡帧率或完整操作延迟。
 
-转换中间模型通过 ONNX 完整类型检查，输入、输出和全部浮点权重为 HALF；1320441 个浮点权重与 NumPy 的 FP16 转换逐个一致，整数权重、维度和模型元数据保留。工具独立运行不需要 Python；上述 ONNX/NumPy 仅用于开发验证。
+| 环境变量 | 设置后的行为 |
+|---|---|
+| SAGA_TRT_BLOCKING_SYNC=1 | 阻塞等待 GPU，以降低 CPU 活动；可能增加延迟 |
+| SAGA_TRT_CUDA_GRAPH=0 | 关闭 CUDA Graph，使用普通提交路径 |
+| SAGA_TRT_PACKED_INPUT=0 | 使用 CPU 完成输入归一化，便于与 GPU 预处理作同机对照 |
+| SAGA_TRT_PACKED_OUTPUT=0 | 恢复完整输出张量回传和 CPU 置信度筛选 |
+| SAGA_TRT_POWER_PROFILE=0 | 关闭同适配器 D3D11 电源配置辅助设备 |
+| SAGA_TRT_PROFILE=1 | 开启阶段计时，主程序每 5 秒写性能摘要 |
 
-从 125,248 张图片中等距抽取同一批 2048 张，中心裁剪最大 320×320，预先读取解码，每轮重复 3 次；置信度 0.25、NMS 0.45、最多 99 框，OpenCV 2 线程。两次运行平均：
+FP16 方形模型在 320 到 640 的 32 倍数档位支持同尺寸 BGR 直接上传。输入需要缩放或填边时仍走 CPU 预处理。FP16 输出在 1024 到 65536 个候选、1 到 128 类时可由 GPU 按当帧阈值筛选，再由 CPU 按原顺序读取结果并执行 NMS。初始化时无法使用对应内核则保留常规路径。
 
-| 同批图片 | 平均预处理＋推理＋后处理 |
-|---|---:|
-| ONNX / DirectML（两轮重测） | 1.27746 ms |
-| TensorRT FP16＋CUDA Graph＋阻塞同步（默认） | 0.67944 ms |
+这些变量在引擎创建时读取，修改后重启程序或重新加载引擎。默认不逐帧写性能日志。变量只作用于继承该环境的进程；在同一 PowerShell 中移除相应 Env: 变量后重启即可恢复默认。
 
-本组默认 TensorRT FP16 平均耗时低约 46.81%。两者均不包含读取、解码、选靶和鼠标操作，不能外推为采集卡帧率或完整操作延迟。FP16 两轮平均分别为 0.678673 / 0.680206 ms，ONNX 为 1.279276 / 1.275651 ms。
+服务端默认请求 Windows 高 GPU 调度优先级和设备支持的最高 CUDA 流优先级。支持 NVAPI 时，启动时还会检查本程序的“优先最高性能”应用配置。本机已启用并回读验证。该选项会增加功耗，全局电源策略保持原值。
 
-ONNX 共 6559 框，FP16 共 6560 框；7/2048 张图片的检测数量或类别数量有变化。按同类别、IoU ≥ 0.5 匹配，匹配 6556 框，ONNX 未匹配 3 框、FP16 未匹配 4 框。匹配框的最大坐标分量差 P95 为 1 像素、最大 13 像素；置信度绝对差平均约 0.000551、最大约 0.037225。这是输出差异比较，裁剪测试没有使用标签评估准确率或 mAP。
+在启动前设置 `SAGA_GPU_MAX_PERFORMANCE=0` 可停用以上优先级请求和启动检查。已有驱动配置会保留，撤销步骤见[显卡性能设置与恢复](采集与推理性能实测.md#显卡性能设置与恢复)。`SAGA_TRT_POWER_PROFILE=0` 只控制 D3D11 辅助设备。可选 NVAPI 工具通过 `tools/prepare_nvapi.ps1` 和 `NvPowerProfile.vcxproj` 构建。
 
-FP16 重复两轮的检测输出逐字节一致。GPU 集成测试中，CUDA Graph 与普通执行在同一测试图片及切换黑图再恢复时的原始输出也逐字节一致。
+## 不接采集卡的验证
 
-以上历史图片测试使用阻塞同步，CPU消耗约为0.535个核心。持续运行延迟修复后，默认改为非阻塞CUDA事件同步；需要降低CPU活动时，在启动程序前设置`SAGA_TRT_BLOCKING_SYNC=1`，移除环境变量或设为`0`后重启恢复低延迟默认值。
+运行 tools/test_tensorrt.ps1 可检查格式转换、加载错误和 CPU 接口。实际 GPU 模型可用 tools/test_tensorrt_model.cpp 配合现有模型与图片验证；该工具不启动主程序、采集或鼠标服务。
 
-RTX 4080 Laptop GPU的真实采集测试另发现轻负载P5降频。新版为CUDA显卡建立同适配器D3D11设备，使NVIDIA控制面板中该程序的“优先最高性能”配置在本机生效；配置需单独设置，并可撤销。处理未提交绘图，也未全局锁频。默认诊断关闭；`SAGA_TRT_PROFILE=1`可记录阶段耗时。部署、CPU/功耗代价及120秒测试结果见[持续延迟诊断](TensorRT延迟诊断-2026-10-03.md)。
-
-实机 NV12 1920×1080、240 FPS、320 中心裁剪，10 秒处理 2400/2400 帧。FP16 默认模式取帧返回至结果平均约 1.280 ms，中位数约 1.002 ms、P95 约 2.226 ms；当时画面没有目标，目标场景由图片集覆盖。该结果不包含采集卡内部、输入设备和鼠标输出的延迟。
-
-模型文件及原始实验输出不入库。图片测试工具：
-
-```powershell
-./tools/build_performance.ps1 -Source tools/benchmark_tensorrt.cpp -Name benchmark_tensorrt
-& './.workbuddy/performance/bin/benchmark_tensorrt.exe' './x64/Release/模型数据/三角洲行动.trt' 'D:/三角洲行动圣人数据集/images' 320 2048 3 './.workbuddy/performance/trt-recheck' 1 2
-```
-
-CPU 回归检查使用 `tools/test_tensorrt.ps1`：模型目录发现、生产 HTTP 路由、未初始化引擎的参数防护以及 FP16 数值舍入、张量转换、Resize 必要参数转换和异常模型数据；不会启动主程序、驱动、鼠标或 GPU 推理。
-
-网页回归检查使用 `node tools/test_web_models.cjs`，验证引擎按钮的灰色禁用状态、同名模型切换、文件删除、空目录、刷新竞态和读取失败恢复；仅开发验证需要 Node.js，软件运行无需 Node.js。
-
-主程序和转换工具的 Release / Debug 均编译通过。实际 GPU 集成测试已验证：直接 BGR、带行填充的 BGR、普通/倒向 BMP 结果一致；切换新图再恢复原图时输出一致；重复加载/销毁三次、99/100 结果缓冲边界、缺失/空/损坏模型的诊断与随后加载有效模型恢复均通过。原 `.trt` 文件保持只读，实际加载的 TensorRT / CUDA DLL 位于程序同目录。
-
-这组测试覆盖本轮固定 SDK 和上述模型；不代表任意模型、显卡或其它 SDK 版本均已验证。需要重跑实际模型测试时，先等待 GPU 空闲；下列工具会使用 GPU，但不启动主程序、驱动安装或鼠标服务：
-
-```powershell
-./tools/build_performance.ps1 -Source tools/test_tensorrt_model.cpp -Name test_tensorrt_model
-# 放到已有运行库的部署目录，核对从程序同目录加载 DLL。
-Copy-Item './.workbuddy/performance/bin/test_tensorrt_model.exe' './x64/Release/test_tensorrt_model.exe'
-& './x64/Release/test_tensorrt_model.exe' './x64/Release/模型数据/三角洲行动.trt' 'D:/你的测试图片.jpg' --expect-fp16
-```
-
-图片需可正常解码；使用自己已有的测试图片替换路径。模型和图片不会被覆盖，异常模型样本在测试自己的临时目录创建并清理。
+图片推理基准使用 tools/benchmark_tensorrt.cpp，通过 tools/build_performance.ps1 编译。必须用相同图片、模型和参数进行对照，并分别说明预处理、GPU 等待与后处理的测量范围。不要用单次最高速度代替持续性能。

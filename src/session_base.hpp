@@ -13,6 +13,7 @@
 #include "OrtRuntimeCompatibility.h"
 #include <opencv2/opencv.hpp>
 #include <dml_provider_factory.h>
+#include "DmlPackedInput.h"
 #include <algorithm>
 #include <iostream>
 #include <memory>
@@ -105,6 +106,7 @@ protected:
     /// @return Vector of output tensors
     std::vector<Ort::Value> outputBuffers_;
     bool reusableOutputs_ = false;
+    std::unique_ptr<DmlPackedInput> packedInput_;
     const std::vector<Ort::Value>& runInference(Ort::Value& inputTensor) {
         if (reusableOutputs_) {
             session_.Run(Ort::RunOptions{nullptr}, inputNames_.data(), &inputTensor,
@@ -262,6 +264,20 @@ private:
             throw std::runtime_error("Invalid input tensor shape. Expected 4D tensor [N, C, H, W].");
         }
 
+        char packed[16]{};
+        if (directML && reusableOutputs_ && !isDynamicInputShape_ && !isDynamicBatchSize_ &&
+            inputTensorShape[1] == 3 && inputShape_.width == inputShape_.height &&
+            inputShape_.width >= 480 && inputShape_.width <= 640 && inputShape_.width % 32 == 0 &&
+            !(GetEnvironmentVariableA("SAGA_DML_PACKED_INPUT", packed, sizeof(packed)) && !std::strcmp(packed, "0"))) {
+            try {
+                auto input = std::make_unique<DmlPackedInput>();
+                input->initialize(sessionOptions_, inputShape_.width);
+                packedInput_ = std::move(input);
+                std::cout << "[INFO] DirectML packed BGR input enabled" << std::endl;
+            } catch (const std::exception& e) {
+                std::cout << "[INFO] DirectML CPU preprocessing retained: " << e.what() << std::endl;
+            }
+        }
         std::cout << "[INFO] Model loaded: " << file_paths::narrow(modelPath.wstring(), CP_UTF8) << std::endl;
         std::cout << "[INFO] Input shape: " << inputShape_.width << "x" << inputShape_.height
                   << (isDynamicInputShape_ ? " (dynamic)" : "") << std::endl;

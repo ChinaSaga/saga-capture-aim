@@ -87,19 +87,23 @@ int wmain(int argc, wchar_t** argv) {
             detector.timed(image, timing);
             image.release(); frame = {};
         }
-        std::vector<double> preprocess, inference, postprocess, total, acquireToResult;
+        std::vector<double> preprocess, inference, postprocess, total, acquireToResult, publishToAcquire, publishToResult;
         unsigned long long first = 0, last = 0, detections = 0;
         const auto begin = Clock::now();
         while (Clock::now() - begin < std::chrono::seconds(seconds)) {
             if (!captureAcquire(frame, sequence, 100)) continue;
             const auto acquired = Clock::now();
+            const double publishedAt = frame.timestampMs;
             if (!first) first = sequence;
             last = sequence;
             cv::Mat image(frame.height, frame.width, CV_8UC3, const_cast<BYTE*>(frame.bmp + 54), frame.stride);
             Timing timing;
             detections += detector.timed(image, timing);
             image.release(); frame = {};
-            acquireToResult.push_back(ms(acquired, Clock::now()));
+            const auto completed = Clock::now();
+            acquireToResult.push_back(ms(acquired, completed));
+            publishToAcquire.push_back(ms(Clock::time_point{}, acquired) - publishedAt);
+            publishToResult.push_back(ms(Clock::time_point{}, completed) - publishedAt);
             preprocess.push_back(timing.preprocess); inference.push_back(timing.inference);
             postprocess.push_back(timing.postprocess); total.push_back(timing.total);
         }
@@ -118,6 +122,7 @@ int wmain(int argc, wchar_t** argv) {
                   << " published_fps=" << published / elapsed << " detections=" << detections << '\n';
         stats("preprocess", preprocess); stats("inference", inference); stats("postprocess", postprocess);
         stats("inference_call", total); stats("acquired_to_result", acquireToResult);
+        stats("published_to_acquired", publishToAcquire); stats("published_to_result", publishToResult);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

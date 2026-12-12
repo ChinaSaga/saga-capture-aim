@@ -77,8 +77,13 @@ struct CaptureFrame {
     int size = 0, width = 0, height = 0;
     size_t stride = 0;
     double timestampMs = 0; // Monotonic publication time of this exact frame.
+#ifdef SAGA_BENCH_CAPTURE
+    double callbackMs = 0;
+#endif
 };
 bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned timeoutMs);
+bool captureWaitSequence(unsigned long long& sequence, unsigned timeoutMs); // No pixel lease for statistics.
+bool captureIsRunning(); // Actual graph state, including failed restart attempts.
 bool captureSetCrop(int size); // Changes the next frame crop without rebuilding DirectShow.
 // Centered rectangle, clipped to the source width; returns applied width, or 0.
 int captureSetRegion(int width, int height);

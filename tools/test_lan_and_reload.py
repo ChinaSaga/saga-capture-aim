@@ -33,7 +33,7 @@ def main():
     parser.add_argument('--hold', action='store_true', help='Keep the scratch server for browser checks')
     parser.add_argument('--occupy-port-80', action='store_true', help='Verify fallback to explicit port')
     parser.add_argument('--occupy-primary-ports', type=int, choices=[0, 1, 11], default=0)
-    parser.add_argument('--web-panel', type=Path, default=ROOT / 'web' / '圣人视觉识别系统.html')
+    parser.add_argument('--web-panel', type=Path, default=ROOT / 'web' / '圣人视觉调校台.html')
     args = parser.parse_args()
     scratch = (ROOT / '.workbuddy').resolve()
     scratch.mkdir(exist_ok=True)
@@ -106,7 +106,7 @@ def main():
                 assert not (directory / obsolete).exists(), obsolete
             print(f'PASS: current-process HTTP probe and background firewall preflight; actual port {primary_port}.', flush=True)
             expected = args.web_panel.read_bytes()
-            panel = directory / '圣人视觉识别系统.html'
+            panel = directory / '圣人视觉调校台.html'
             # Start with no HTML: no bundled fallback, and tuning stays disabled.
             before = (directory / '圣人自用.js').read_bytes()
             for host in ['127.0.0.1', args.lan_ip]:

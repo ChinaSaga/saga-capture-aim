@@ -2,17 +2,22 @@
 #define NOMINMAX
 #include "HumanTrajectory.h"
 #include "HumanTrajectoryModel.h"
+#include "FileIO.h"
 #include <windowsx.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 #pragma comment(lib, "shell32.lib")
@@ -49,10 +54,10 @@ std::wstring wide(const std::string& text)
     return result;
 }
 
-void consoleLine(const std::wstring& text)
+void consoleLine(const std::wstring& text, DWORD destination = STD_OUTPUT_HANDLE)
 {
     const std::wstring line = text + L"\r\n";
-    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE output = GetStdHandle(destination);
     DWORD mode, written;
     if (GetConsoleMode(output, &mode)) {
         WriteConsoleW(output, line.data(), (DWORD)line.size(), &written, nullptr);
@@ -153,6 +158,7 @@ struct Collector {
     bool recording = false;
     ht::Point red{}, blue{};
     std::vector<ht::Point> path;
+    std::vector<ht::Point> lastRecording;
     std::wstring status;
     std::mt19937 random{std::random_device{}()};
     static constexpr int radius = 40;
@@ -216,9 +222,30 @@ struct Collector {
                 status = L"保存失败，请检查文件后重试";
                 MessageBoxW(window, wide(error.what()).c_str(), L"人手数据记录", MB_OK | MB_ICONERROR);
             }
+            // Keep the actual window observations, including the finishing click.
+            // The training CSV has its own ten-point sampling convention.
+            lastRecording.swap(path);
+            if (lastRecording.back().x != mouse.x || lastRecording.back().y != mouse.y)
+                lastRecording.push_back(mouse);
             path.clear();
             spawnBlue();
         }
+        InvalidateRect(window, nullptr, FALSE);
+    }
+    void exportLastRecording() {
+        if (recording || lastRecording.size() < 2) return;
+        std::ostringstream rows;
+        rows << "step,dx_px,dy_px\n";
+        for (size_t i = 1; i < lastRecording.size(); ++i) {
+            const auto& previous = lastRecording[i - 1];
+            const auto& current = lastRecording[i];
+            rows << i << ',' << int64_t(current.x) - previous.x << ','
+                 << int64_t(previous.y) - current.y << '\n'; // Match the training CSV's upward Y axis.
+        }
+        if (file_io::write(csv.parent_path() / L"上一笔实测位移.csv", std::move(rows).str()))
+            status = L"已导出上一笔实测位移.csv，共 " + std::to_wstring(lastRecording.size() - 1) + L" 段";
+        else
+            status = L"导出失败，请检查目录权限或关闭占用 CSV 的程序，再按 S 重试";
         InvalidateRect(window, nullptr, FALSE);
     }
     void paint() {
@@ -237,7 +264,7 @@ struct Collector {
         };
         text(L"累计记录：" + std::to_wstring(count) + L" 条", {20, 15, width - 20, 55}, RGB(255,255,255));
         text(L"点击红球开始 → 移动到蓝球，再点击结束", {20, 62, width - 20, 105}, RGB(255,255,255));
-        text(L"按 Esc 或 Q 退出，完成的记录自动保存", {20, 110, width - 20, 150}, RGB(160,160,160));
+        text(L"按 S 导出上一笔实测位移，按 Esc 或 Q 退出", {20, 110, width - 20, 150}, RGB(160,160,160));
         text(status, {20, height - 70, width - 20, height - 20}, recording ? RGB(80,255,100) : RGB(210,210,210));
         auto ball = [&](ht::Point point, COLORREF color, COLORREF outline) {
             HBRUSH brush = CreateSolidBrush(color);
@@ -278,6 +305,7 @@ struct Collector {
         case WM_LBUTTONDOWN: self->click({GET_X_LPARAM(l), GET_Y_LPARAM(l)}); return 0;
         case WM_KEYDOWN:
             if (w == VK_ESCAPE || w == 'Q') DestroyWindow(window);
+            else if (w == 'S' && !(l & (1L << 30))) self->exportLastRecording();
             return 0;
         case WM_CLOSE: DestroyWindow(window); return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -322,6 +350,15 @@ struct ToolProcess {
         return false;
     }
 } toolProcess;
+
+int inspectionCoordinate(const wchar_t* text)
+{
+    wchar_t* end;
+    errno = 0;
+    const auto value = std::wcstol(text, &end, 10);
+    if (end == text || *end || errno == ERANGE) throw std::runtime_error("X 和 Y 必须是有效范围内的整数。");
+    return static_cast<int>(value);
+}
 } // namespace
 
 bool runHumanTrajectoryCommandLine(HINSTANCE instance, int& result)
@@ -332,13 +369,23 @@ bool runHumanTrajectoryCommandLine(HINSTANCE instance, int& result)
     struct ArgumentsCleanup { wchar_t** value; ~ArgumentsCleanup() { LocalFree(value); } } cleanup{arguments};
     if (count < 2) return false;
     const bool training = wcscmp(arguments[1], L"--train-human-data") == 0;
-    if (!training && wcscmp(arguments[1], L"--collect-human-data") != 0) return false;
+    const bool inspecting = wcscmp(arguments[1], L"--inspect-human-data") == 0;
+    if (!training && !inspecting && wcscmp(arguments[1], L"--collect-human-data") != 0) return false;
+    if (inspecting && !GetStdHandle(STD_OUTPUT_HANDLE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        FILE* console = nullptr;
+        freopen_s(&console, "CONOUT$", "w", stdout);
+    }
     bool pause = training;
     if (training) prepareConsole();
     try {
         int epochs = 500;
         fs::path directory = executablePath().parent_path() / L"人手数据";
-        for (int i = 2; i < count; ++i) {
+        ht::Point total{};
+        if (inspecting) {
+            if (count < 4) throw std::runtime_error("用法：--inspect-human-data X Y [--data-dir 数据目录]");
+            total = {inspectionCoordinate(arguments[2]), inspectionCoordinate(arguments[3])};
+        }
+        for (int i = inspecting ? 4 : 2; i < count; ++i) {
             if (wcscmp(arguments[i], L"--no-pause") == 0) pause = false;
             else if (wcscmp(arguments[i], L"--data-dir") == 0 && i + 1 < count) directory = fs::absolute(arguments[++i]);
             else if (wcscmp(arguments[i], L"--epochs") == 0 && i + 1 < count && training) {
@@ -348,13 +395,24 @@ bool runHumanTrajectoryCommandLine(HINSTANCE instance, int& result)
                 epochs = (int)value;
             } else throw std::runtime_error("无法识别的人手轨迹命令行参数。");
         }
+        if (inspecting) {
+            auto data = directory / dataFileName;
+            if (!fs::exists(data)) data = directory / L"mouse_data.csv";
+            const auto matches = ht::writeRecordedSteps(data, total, std::cout);
+            std::cout.flush();
+            if (!std::cout) throw std::runtime_error("无法写入采样段明细。");
+            result = matches ? 0 : 2;
+            if (!matches) consoleLine(L"记录中没有这个 X、Y 的样本。", STD_ERROR_HANDLE);
+            return true;
+        }
         DataLock lock(directory);
         migrateLegacyData(directory);
         result = training ? runTraining(directory, epochs) : Collector(directory).run(instance);
         if (pause) pauseConsole();
     } catch (const std::exception& error) {
         result = 1;
-        if (training) {
+        if (inspecting) consoleLine(L"失败：" + wide(error.what()), STD_ERROR_HANDLE);
+        else if (training) {
             consoleLine(L"失败：" + wide(error.what()));
             if (pause) pauseConsole();
         } else MessageBoxW(nullptr, wide(error.what()).c_str(), L"人手数据记录", MB_OK | MB_ICONERROR);

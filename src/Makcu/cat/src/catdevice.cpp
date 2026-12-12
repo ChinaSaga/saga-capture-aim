@@ -37,14 +37,14 @@ namespace cat {
         disconnect();
     }
 
-    ErrorCode Device::connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms) {
+    ErrorCode Device::connect(const std::string& ip, int port, const std::string& uuid, int timeout_ms, Protocol protocol) {
         std::lock_guard<std::mutex> lock(m_impl->mutex);
 
         if (m_impl->connected.load()) {
             return ErrorCode::SUCCESS;
         }
 
-        auto result = m_impl->catNet->init(ip, port, uuid, timeout_ms);
+        auto result = m_impl->catNet->init(ip, port, uuid, timeout_ms, protocol);
         
         if (result == CatNetCore::ErrorCode::SUCCESS) {
             m_impl->connected.store(true);
@@ -170,6 +170,12 @@ namespace cat {
         auto result = m_impl->catNet->tapKeyboardButton(keycode, hold_ms);
         return static_cast<ErrorCode>(result);
     }
+
+    uint64_t Device::inputRevision() const { return m_impl->catNet->inputRevision(); }
+    void Device::waitForInputChange(uint64_t revision, int timeoutMs) {
+        m_impl->catNet->waitForInputChange(revision, timeoutMs);
+    }
+    void Device::wakeInputWaiters() { m_impl->catNet->wakeInputWaiters(); }
 
     bool Device::isMouseButtonPressed(MouseButton button) {
         if (!m_impl->monitoring.load()) {

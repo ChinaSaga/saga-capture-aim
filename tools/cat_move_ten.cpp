@@ -19,7 +19,10 @@ int wmain(int argc, wchar_t** argv) {
  GetPrivateProfileStringW(L"CAT",L"UUID",L"",uuid,128,argv[1]);
  auto ascii=[](const wchar_t* s) { std::string r; while (*s) r.push_back(static_cast<char>(*s++)); return r; };
  cat::Device device;
- auto connected=device.connect(ascii(ip),_wtoi(port),ascii(uuid),1000);
+ wchar_t protocol[16]{};
+ GetPrivateProfileStringW(L"CAT",L"Protocol",L"2.0",protocol,16,argv[1]);
+ const auto mode = wcscmp(protocol,L"1.2")==0 ? cat::Protocol::Cat12 : cat::Protocol::Km20;
+ auto connected=device.connect(ascii(ip),_wtoi(port),ascii(uuid),1000,mode);
  std::printf("connect=%d\n",(int)connected); std::fflush(stdout);
  if(connected!=cat::ErrorCode::SUCCESS) return 3;
  int ok=0;

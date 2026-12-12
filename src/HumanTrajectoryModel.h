@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +29,8 @@ struct Network {
 // Retains the Python collector's ten-point sampling, inverted Y and X mirror.
 bool appendRecording(const std::filesystem::path& csv, const std::vector<Point>& path);
 std::vector<Sample> loadSamples(const std::filesystem::path& csv);
+// Read-only inspection of the ten points actually stored in matching CSV rows.
+size_t writeRecordedSteps(const std::filesystem::path& csv, Point total, std::ostream& output);
 double accumulateGradient(const Network& network, const Sample& sample, Parameters& gradient);
 double meanLoss(const Network& network, const std::vector<Sample>& samples);
 

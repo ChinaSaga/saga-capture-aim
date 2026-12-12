@@ -4,12 +4,14 @@
 #include "HumanTrajectoryModel.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace humanTrajectory {
 namespace {
@@ -43,31 +45,76 @@ void validate(const Parameters& values)
         if (!std::isfinite(value)) throw std::runtime_error("训练出现无效数值，已有模型保持不变。");
 }
 
-Sample parseRow(const std::string& line)
+using RecordedRow = std::array<Point, 11>; // Stored total followed by ten sampled positions.
+
+void skipWhitespace(std::string_view& text)
 {
-    Sample sample;
-    std::istringstream stream(line);
-    for (int i = 0; i < 11; ++i) {
-        stream >> std::ws;
-        if (stream.get() != '"') throw std::runtime_error("坐标应使用 CSV 引号包裹，例如 \"12,-5\"。");
-        std::string coordinate;
-        if (!std::getline(stream, coordinate, '"') || stream.eof()) throw std::runtime_error("坐标缺少结束引号。");
-        std::istringstream pair(coordinate);
-        int x, y;
-        char comma;
-        if (!(pair >> x >> comma >> y) || comma != ',') throw std::runtime_error("坐标必须是两个整数。");
-        pair >> std::ws;
-        if (!pair.eof()) throw std::runtime_error("坐标中包含多余内容。");
-        if (i == 0) sample.input = {float(x), float(y)};
-        else {
-            sample.target[(i - 1) * 2] = float(x);
-            sample.target[(i - 1) * 2 + 1] = float(y);
-        }
-        stream >> std::ws;
-        if (i < 10 && stream.get() != ',') throw std::runtime_error("每行必须有目标位移和 10 个轨迹点，共 11 列。");
+    while (!text.empty() && (text.front() == ' ' || (text.front() >= '\t' && text.front() <= '\r')))
+        text.remove_prefix(1);
+}
+
+void requireCharacter(std::string_view& text, char expected, const char* message)
+{
+    skipWhitespace(text);
+    if (text.empty() || text.front() != expected) throw std::runtime_error(message);
+    text.remove_prefix(1);
+}
+
+int readCoordinate(std::string_view& text)
+{
+    skipWhitespace(text);
+    if (text.starts_with('+')) {
+        text.remove_prefix(1);
+        if (text.empty() || text.front() < '0' || text.front() > '9')
+            throw std::runtime_error("坐标必须是整数。");
     }
-    if (!stream.eof()) throw std::runtime_error("每行只能有 11 列。");
-    return sample;
+    int value;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{}) throw std::runtime_error("坐标必须是有效范围内的整数。");
+    text.remove_prefix(static_cast<size_t>(result.ptr - text.data()));
+    return value;
+}
+
+RecordedRow parseRow(std::string_view text)
+{
+    RecordedRow row;
+    for (size_t i = 0; i < row.size(); ++i) {
+        if (i) requireCharacter(text, ',', "每行必须有目标位移和 10 个轨迹点，共 11 列。");
+        requireCharacter(text, '"', "坐标应使用 CSV 引号包裹。");
+        row[i].x = readCoordinate(text);
+        requireCharacter(text, ',', "坐标必须是两个整数。");
+        row[i].y = readCoordinate(text);
+        requireCharacter(text, '"', "坐标末尾应为引号。");
+    }
+    skipWhitespace(text);
+    if (!text.empty()) throw std::runtime_error("每行只能有 11 列。");
+    return row;
+}
+
+template<class Visit>
+void visitRecordedRows(const std::filesystem::path& csv, Visit visit)
+{
+    std::ifstream input(csv, std::ios::binary);
+    if (!input) throw std::runtime_error("无法读取人手采集数据文件。");
+    std::string line;
+    size_t number = 0;
+    bool hasSamples = false;
+    while (std::getline(input, line)) {
+        ++number;
+        std::string_view text(line);
+        if (number == 1 && text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
+        skipWhitespace(text);
+        if (text.empty()) continue;
+        RecordedRow row;
+        try { row = parseRow(text); }
+        catch (const std::runtime_error& error) {
+            throw std::runtime_error("CSV 第 " + std::to_string(number) + " 行：" + error.what());
+        }
+        visit(number, row);
+        hasSamples = true;
+    }
+    if (input.bad() || !input.eof()) throw std::runtime_error("读取采集数据时发生错误。");
+    if (!hasSamples) throw std::runtime_error("还没有有效数据，请先点击红球、蓝球完成记录。");
 }
 } // namespace
 
@@ -110,23 +157,32 @@ bool appendRecording(const std::filesystem::path& csv, const std::vector<Point>&
 
 std::vector<Sample> loadSamples(const std::filesystem::path& csv)
 {
-    std::ifstream input(csv, std::ios::binary);
-    if (!input) throw std::runtime_error("无法读取 人手数据.txt，请先记录人手数据。");
     std::vector<Sample> samples;
-    std::string line;
-    size_t number = 0;
-    while (std::getline(input, line)) {
-        ++number;
-        if (number == 1 && line.compare(0, 3, "\xef\xbb\xbf") == 0) line.erase(0, 3);
-        if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
-        try { samples.push_back(parseRow(line)); }
-        catch (const std::exception& error) {
-            throw std::runtime_error("CSV 第 " + std::to_string(number) + " 行：" + error.what());
+    visitRecordedRows(csv, [&](size_t, const RecordedRow& row) {
+        auto& sample = samples.emplace_back();
+        sample.input = {float(row[0].x), float(row[0].y)};
+        for (size_t i = 1; i < row.size(); ++i) {
+            sample.target[(i - 1) * 2] = float(row[i].x);
+            sample.target[(i - 1) * 2 + 1] = float(row[i].y);
         }
-    }
-    if (!input.eof()) throw std::runtime_error("读取采集数据时发生错误。");
-    if (samples.empty()) throw std::runtime_error("还没有有效数据，请先点击红球、蓝球完成记录。");
+    });
     return samples;
+}
+
+size_t writeRecordedSteps(const std::filesystem::path& csv, Point total, std::ostream& output)
+{
+    output << "sample_row,step,dx_px,dy_px\n";
+    size_t matches = 0;
+    visitRecordedRows(csv, [&](size_t line, const RecordedRow& row) {
+        if (row[0].x != total.x || row[0].y != total.y) return;
+        ++matches;
+        for (size_t i = 2; i < row.size(); ++i) {
+            output << line << ',' << i - 1 << ',' << int64_t(row[i].x) - row[i-1].x
+                   << ',' << int64_t(row[i].y) - row[i-1].y << '\n';
+        }
+    });
+    if (!output) throw std::runtime_error("无法输出采样段明细。");
+    return matches;
 }
 
 double accumulateGradient(const Network& network, const Sample& sample, Parameters& gradient)

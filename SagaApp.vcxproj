@@ -136,6 +136,10 @@
   <ItemGroup>
     <!-- 应用层（原 SagaApp\） -->
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\GpuPerformance.cpp" />
+    <ClCompile Include="src\NvidiaPerformance.cpp">
+      <AdditionalIncludeDirectories>$(ProjectDir).deps\nvapi;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="src\HumanTrajectory.cpp" />
     <ClCompile Include="src\HumanTrajectoryModel.cpp">
       <!-- Backpropagation and finite-value checks require precise FP semantics. -->
@@ -167,17 +171,22 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\CapturePixels.h" />
+    <ClInclude Include="src\SimdCapabilities.h" />
     <ClInclude Include="src\Screenshot.h" />
     <ClInclude Include="src\FrameWait.h" />
     <ClInclude Include="src\App.h" />
     <ClInclude Include="src\AimProfiles.h" />
     <ClInclude Include="src\CoefficientMove.h" />
     <ClInclude Include="src\SpeedCompensation.h" />
+    <ClInclude Include="src\ConfidenceCalibration.h" />
     <ClInclude Include="src\TrajectorySteps.h" />
     <ClInclude Include="src\HumanTrajectory.h" />
     <ClInclude Include="src\HumanTrajectoryModel.h" />
     <ClInclude Include="src\Inference.h" />
     <ClInclude Include="src\TensorPixels.h" />
+    <ClInclude Include="src\TrtPackedInput.h" />
+    <ClInclude Include="src\GpuPerformance.h" />
+    <ClInclude Include="src\NvidiaAppProfile.h" />
     <ClInclude Include="src\YoloScores.h" />
     <ClInclude Include="src\TrtRuntime.h" />
     <ClInclude Include="src\NcnnPostprocess.h" />
@@ -196,6 +205,11 @@
     <ClInclude Include="src\Makcu\include\serialprotocol.h" />
     <ClInclude Include="src\Makcu\include\serialport.h" />
     <ClInclude Include="src\Makcu\cat\include\catdevice.h" />
+    <ClInclude Include="src\Makcu\cat\src\km_protocol.h" />
+    <ClInclude Include="src\DmlPackedInput.h" />
+    <ClInclude Include="src\NcnnPackedInput.h" />
+    <ClInclude Include="src\TrtPackedOutput.h" />
+    <ClInclude Include="src\WorkerWake.h" />
     <ClInclude Include="src\drv\CH343SER.INF" />
     <ClInclude Include="src\WchHardwareId.h" />
     <ClInclude Include="src\AppExit.h" />

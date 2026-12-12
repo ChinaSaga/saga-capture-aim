@@ -344,7 +344,6 @@ public:
         if (crop <= 0 || crop > width || crop > height || crop > 640) return false;
         if (!frame_layout(type, width, height, layout_)) return false;
         width_ = width; height_ = height;
-        rows_.reset(new Row[640]);
         cropLayout(crop, crop);
         for (unsigned i = 0; i < kCaptureSlots; ++i) {
             storage_[i].reset(static_cast<BYTE*>(_aligned_malloc(static_cast<size_t>(54 + 1920 * 640 * 3) + 64, 64)), FreeAligned{});
@@ -353,15 +352,7 @@ public:
             // the first pixel row to 64 bytes (common crop widths keep it so).
             buffers_[i] = storage_[i].get() + 10;
             std::memset(buffers_[i], 0, size_);
-
-        }
-        switch (layout_.format) {
-        case PixelFormat::Bgr24: kernel_ = convert<PixelFormat::Bgr24>; break;
-        case PixelFormat::Yuy2: kernel_ = convert<PixelFormat::Yuy2>; break;
-        case PixelFormat::Nv12: kernel_ = convert<PixelFormat::Nv12>; break;
-        case PixelFormat::Nv21: kernel_ = convert<PixelFormat::Nv21>; break;
-        case PixelFormat::P010: kernel_ = convert<PixelFormat::P010>; break;
-        default: __assume(0);
+            slotLayout_[i] = 0;
         }
         g_captureFrame = {};
         return true;
@@ -375,6 +366,9 @@ public:
         return BufferCB(0, data, sample->GetActualDataLength());
     }
     HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE* data, long bytes) override {
+#ifdef SAGA_BENCH_CAPTURE
+        const double callbackMs = frameClockMs();
+#endif
         // Only producers and reconfiguration touch the slot array. A free
         // slot has no published/consumer reference, so converting it does not
         // require the snapshot lock. Readers can acquire the last completed
@@ -389,18 +383,24 @@ public:
         for (; slot < kCaptureSlots; ++slot) if (storage_[slot].use_count() == 1) break;
         if (slot == kCaptureSlots) return S_OK; // Drop rather than queue stale frames.
         BYTE* completed = buffers_[slot];
-        writeHeader(completed);
-        kernel_(*this, data, completed + 54);
-        // Odd crop widths leave 1-3 BMP padding bytes. A larger crop can reuse
-        // a slot written with another stride; never expose those old bytes.
-        const size_t pixelBytes = static_cast<size_t>(cropWidth_) * 3;
-        if (pixelBytes != stride_) {
-            for (int y = 0; y < crop_; ++y)
-                std::memset(completed + 54 + y * stride_ + pixelBytes, 0, stride_ - pixelBytes);
+        // Leased frames are read-only. Header and row padding stay valid
+        // until a free slot is first used with different crop geometry.
+        if (slotLayout_[slot] != layoutGeneration_) {
+            writeHeader(completed);
+            const size_t pixelBytes = static_cast<size_t>(cropWidth_) * 3;
+            if (pixelBytes != stride_) {
+                for (int y = 0; y < crop_; ++y)
+                    std::memset(completed + 54 + y * stride_ + pixelBytes, 0, stride_ - pixelBytes);
+            }
+            slotLayout_[slot] = layoutGeneration_;
         }
+        kernel_(*this, data, completed + 54);
         {
             Lock snapshot(g_snapshotLock);
             g_captureFrame = {storage_[slot], completed, size_, cropWidth_, crop_, stride_, frameClockMs()};
+#ifdef SAGA_BENCH_CAPTURE
+            g_captureFrame.callbackMs = callbackMs;
+#endif
             ++g_captureSequence;
         }
         WakeAllConditionVariable(&g_frameReady);
@@ -432,7 +432,6 @@ public:
         Lock snapshot(g_snapshotLock);
         g_captureFrame = {};
         for (auto& slot : storage_) slot.reset();
-        rows_.reset();
         kernel_ = nullptr; width_ = height_ = 0;
         WakeAllConditionVariable(&g_frameReady);
     }
@@ -445,13 +444,22 @@ private:
         left_ = (width - cropWidth) / 2;
         stride_ = (static_cast<size_t>(cropWidth) * 3 + 3) & ~size_t(3);
         size_ = static_cast<int>(54 + stride_ * crop);
-        const int top = (height - crop) / 2;
-        unpairedFirst_ = (top & 1) != 0;
-        for (int y = 0; y < crop; ++y) {
-            const int logicalRow = top + y;
-            rows_[y].luma = static_cast<size_t>(layout_.bottomUp ? height - 1 - logicalRow : logicalRow) * layout_.pitch;
-            rows_[y].chroma = (static_cast<size_t>(height) + logicalRow / 2) * layout_.pitch;
+        top_ = (height - crop) / 2;
+        // Select the complete converter on geometry changes. Its row calls
+        // are direct, so the AVX2 loop can inline across the row boundary.
+        using namespace capture_pixels;
+        switch (layout_.format) {
+        case PixelFormat::Bgr24: kernel_ = convert<PixelFormat::Bgr24>; break;
+        case PixelFormat::Yuy2:
+            kernel_ = detail::select_kernel<Kernel>(left_, cropWidth, convert<PixelFormat::Yuy2, yuy2_row_avx2>,
+                convert<PixelFormat::Yuy2, detail::yuy2_row_wide>, convert<PixelFormat::Yuy2, detail::yuy2_row_vbmi>);
+            break;
+        case PixelFormat::Nv12: kernel_ = planarKernel<PixelFormat::Nv12>(left_, cropWidth); break;
+        case PixelFormat::Nv21: kernel_ = planarKernel<PixelFormat::Nv21>(left_, cropWidth); break;
+        case PixelFormat::P010: kernel_ = planarKernel<PixelFormat::P010>(left_, cropWidth); break;
+        default: __assume(0);
         }
+        ++layoutGeneration_;
     }
     void writeHeader(BYTE* completed) const {
             BITMAPFILEHEADER file = {};
@@ -463,69 +471,65 @@ private:
             std::memcpy(completed, &file, sizeof(file));
             std::memcpy(completed + sizeof(file), &info, sizeof(info));
     }
-    struct Row { size_t luma, chroma; };
     struct FreeAligned { void operator()(BYTE* value) const { _aligned_free(value); } };
     using Kernel = void (*)(const FrameReceiver&, const BYTE*, BYTE*);
 
-    template<PixelFormat Format>
-    static __forceinline void convert_row(const FrameReceiver& state, const BYTE* data, const Row& row, BYTE* destination) {
-        const BYTE* source = data + row.luma;
-        if constexpr (Format == PixelFormat::Bgr24) {
-            std::memcpy(destination, source + static_cast<size_t>(state.left_) * 3, static_cast<size_t>(state.cropWidth_) * 3);
-        } else if constexpr (Format == PixelFormat::Yuy2) {
-            capture_pixels::yuy2_row(source, state.left_, state.cropWidth_, destination, state.layout_.conversion);
-        } else {
-            const BYTE* chroma = data + row.chroma;
-            if constexpr (Format == PixelFormat::Nv12)
-                capture_pixels::nv12_row(source, chroma, state.left_, state.cropWidth_, destination, state.layout_.conversion);
-            else if constexpr (Format == PixelFormat::Nv21)
-                capture_pixels::nv21_row(source, chroma, state.left_, state.cropWidth_, destination, state.layout_.conversion);
-            else
-                capture_pixels::p010_row(source, chroma, state.left_, state.cropWidth_, destination, state.layout_.conversion);
-        }
-    }
-
-    template<PixelFormat Format>
+    template<PixelFormat Format, auto RowKernel = nullptr>
     static void convert(const FrameReceiver& state, const BYTE* data, BYTE* destination) {
-        const Row* row = state.rows_.get();
-        if constexpr (Format == PixelFormat::Bgr24 || Format == PixelFormat::Yuy2) {
-            for (int y = 0; y < state.crop_; ++y, destination += state.stride_)
-                convert_row<Format>(state, data, row[y], destination);
+        const size_t pitch = state.layout_.pitch;
+        const size_t stride = state.stride_;
+        const int height = state.crop_;
+        const int left = state.left_, width = state.cropWidth_;
+        const auto& color = state.layout_.conversion;
+        if constexpr (Format == PixelFormat::Bgr24) {
+            const bool flip = state.layout_.bottomUp;
+            const int firstRow = flip ? state.height_ - 1 - state.top_ : state.top_;
+            const BYTE* first = data + firstRow * pitch + size_t(left) * 3;
+            const ptrdiff_t step = flip ? -static_cast<ptrdiff_t>(pitch) : static_cast<ptrdiff_t>(pitch);
+            const size_t pixelBytes = size_t(width) * 3;
+            for (int y = 0; y < height; ++y, destination += stride)
+                std::memcpy(destination, first + y * step, pixelBytes);
+        } else if constexpr (Format == PixelFormat::Yuy2) {
+            const BYTE* first = data + state.top_ * pitch;
+            for (int y = 0; y < height; ++y, destination += stride)
+                RowKernel(first + y * pitch, left, width, destination, color);
         } else {
+            constexpr bool tenBit = Format == PixelFormat::P010, swapUV = Format == PixelFormat::Nv21;
+            const BYTE* first = data + state.top_ * pitch;
+            const BYTE* chroma = data + (state.height_ + size_t(state.top_ / 2)) * pitch;
             int y = 0;
-            // A center crop may begin at the second row of a 4:2:0 chroma pair
-            // in BMP order. Peel it once, then every pair shares one UV row.
-            if (state.unpairedFirst_) {
-                convert_row<Format>(state, data, row[0], destination);
-                destination += state.stride_;
+            // A crop can start at the second luma row of a chroma pair.
+            if (state.top_ & 1) {
+                capture_pixels::detail::planar_row<tenBit, swapUV>(first, chroma, left, width, destination, color);
+                destination += stride;
+                chroma += pitch;
                 y = 1;
             }
-            for (; y + 1 < state.crop_; y += 2, destination += state.stride_ * 2) {
-                const BYTE* source0 = data + row[y].luma;
-                const BYTE* source1 = data + row[y + 1].luma;
-                const BYTE* chroma = data + row[y].chroma;
-                BYTE* output1 = destination + state.stride_;
-                if constexpr (Format == PixelFormat::Nv12)
-                    capture_pixels::nv12_two_rows(source0, source1, chroma, state.left_, state.cropWidth_, destination, output1, state.layout_.conversion);
-                else if constexpr (Format == PixelFormat::Nv21)
-                    capture_pixels::nv21_two_rows(source0, source1, chroma, state.left_, state.cropWidth_, destination, output1, state.layout_.conversion);
-                else
-                    capture_pixels::p010_two_rows(source0, source1, chroma, state.left_, state.cropWidth_, destination, output1, state.layout_.conversion);
+            for (; y + 1 < height; y += 2, chroma += pitch, destination += stride * 2) {
+                const BYTE* source = first + y * pitch;
+                RowKernel(source, source + pitch, chroma, left, width, destination, destination + stride, color);
             }
-            if (y < state.crop_) convert_row<Format>(state, data, row[y], destination);
+            if (y < height)
+                capture_pixels::detail::planar_row<tenBit, swapUV>(first + y * pitch, chroma, left, width, destination, color);
         }
+    }
+    template<PixelFormat Format>
+    static Kernel planarKernel(int left, int width) {
+        constexpr bool tenBit = Format == PixelFormat::P010, swapUV = Format == PixelFormat::Nv21;
+        using namespace capture_pixels::detail;
+        return select_kernel<Kernel>(left, width, convert<Format, two_rows<tenBit, swapUV>>,
+            convert<Format, two_rows_wide<tenBit, swapUV>>, convert<Format, two_rows_vbmi<tenBit, swapUV>>);
     }
     volatile LONG refs_ = 1;
     SRWLOCK producerLock_ = SRWLOCK_INIT;
     HANDLE firstFrame_ = nullptr;
     std::shared_ptr<BYTE> storage_[kCaptureSlots];
     BYTE* buffers_[kCaptureSlots] = {};
-    std::unique_ptr<Row[]> rows_;
     Kernel kernel_ = nullptr;
     FrameLayout layout_;
     size_t stride_ = 0;
-    int size_ = 0, crop_ = 0, cropWidth_ = 0, left_ = 0, width_ = 0, height_ = 0;
-    bool unpairedFirst_ = false;
+    int size_ = 0, crop_ = 0, cropWidth_ = 0, left_ = 0, top_ = 0, width_ = 0, height_ = 0;
+    unsigned long long slotLayout_[kCaptureSlots] = {}, layoutGeneration_ = 0;
 };
 HRESULT set_format(IAMStreamConfig* config, int width, int height, const GUID& subtype, int fps) {
     int count = 0, bytes = 0;
@@ -592,7 +596,9 @@ public:
     }
     bool setCrop(int size) { return receiver_.setCrop(size); }
     int setRegion(int width, int height) { return receiver_.setRegion(width, height); }
+    bool running() const { return running_; }
     void stop() {
+        running_ = false;
         // Stop streaming before releasing the two frame buffers.
         if (control_) { captureLog("停止旧采集图"); control_->Stop(); }
         if (grabber_) grabber_->SetCallback(nullptr, 0);
@@ -661,9 +667,17 @@ public:
             }
             AM_MEDIA_TYPE connected = {};
             hr = grabber_->GetConnectedMediaType(&connected);
-            const bool valid = SUCCEEDED(hr) && receiver_.configure(connected, width, height, crop);
+            if (SUCCEEDED(hr)) {
+                try {
+                    if (!receiver_.configure(connected, width, height, crop)) hr = VFW_E_INVALIDMEDIATYPE;
+                } catch (const std::bad_alloc&) {
+                    // Shared ownership also allocates a control block. Keep
+                    // allocation failures on the normal graph cleanup path.
+                    hr = E_OUTOFMEMORY;
+                }
+            }
             free_media_type(connected);
-            if (!valid) { hr = VFW_E_INVALIDMEDIATYPE; break; }
+            if (FAILED(hr)) break;
             firstFrame_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!firstFrame_) { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
             receiver_.set_event(firstFrame_);
@@ -682,6 +696,7 @@ public:
                 break;
             }
             captureLog("首帧已收到，采集启动成功");
+            running_ = true;
             return "成功";
         } while (false);
         captureLog(error_text(step, hr));
@@ -698,6 +713,7 @@ private:
     ComPtr<IMediaControl> control_;
     CO_MTA_USAGE_COOKIE mta_ = nullptr;
     HANDLE firstFrame_ = nullptr;
+    bool running_ = false;
 };
 
 CaptureSession g_capture;
@@ -807,9 +823,10 @@ const char* saga::setcjk_ex(const char* deviceName, int width, int height, const
 }
 
 bool captureSetCrop(int size) { return g_capture.setCrop(size); }
+bool captureIsRunning() { Lock lock(g_apiLock); return g_capture.running(); }
 int captureSetRegion(int width, int height) { return g_capture.setRegion(width, height); }
 
-bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned timeoutMs) {
+static bool waitForCapture(CaptureFrame* frame, unsigned long long& sequence, unsigned timeoutMs) {
     Lock snapshot(g_snapshotLock);
     if (!g_captureFrame.owner || sequence == g_captureSequence) {
         if (!timeoutMs) return false;
@@ -821,7 +838,15 @@ bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned 
                 static_cast<DWORD>(deadline - now), 0) && GetLastError() == ERROR_TIMEOUT) return false;
         } while (!g_captureFrame.owner || sequence == g_captureSequence);
     }
-    frame = g_captureFrame;
+    if (frame) *frame = g_captureFrame;
     sequence = g_captureSequence;
     return true;
+}
+
+bool captureAcquire(CaptureFrame& frame, unsigned long long& sequence, unsigned timeoutMs) {
+    return waitForCapture(&frame, sequence, timeoutMs);
+}
+
+bool captureWaitSequence(unsigned long long& sequence, unsigned timeoutMs) {
+    return waitForCapture(nullptr, sequence, timeoutMs);
 }

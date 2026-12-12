@@ -6,10 +6,10 @@
 #include <limits>
 
 namespace config_value {
-inline int integer(const std::string& text) {
+inline int integer(const std::string& text, int fallback = 0) {
     int value = 0;
     auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : 0;
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? value : fallback;
 }
 inline bool finite(float value) {
     // Preserve validation with the project's /fp:fast configuration.

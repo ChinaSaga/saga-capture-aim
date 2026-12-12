@@ -75,7 +75,12 @@ int validate() {
     if (g_captureSequence != sequence) return 3;
     receiver.BufferCB(0, sample.data(), static_cast<long>(sample.size()));
     if (g_captureSequence != sequence + 1) return 4;
+    auto observed = sequence;
+    const auto owners = g_captureFrame.owner.use_count();
+    if (!captureWaitSequence(observed, 0) || observed != sequence + 1 ||
+        g_captureFrame.owner.use_count() != owners || captureWaitSequence(observed, 1)) return 4;
     receiver.clear();
+    if (captureWaitSequence(observed, 0) || observed != sequence + 1) return 4;
     // Validate the whole crop against independently generated source pixels,
     // including the last scanline, both DIB orientations and the RGB24 header
     // used by Live Gamer Ultra 2.1. A frame count alone cannot detect garbage.

@@ -11,6 +11,8 @@ if ($InstallDependencies) {
     if ($Python) { $arguments.Python = $Python }
     & (Join-Path $PSScriptRoot 'install_dependencies.ps1') @arguments
     & (Join-Path $PSScriptRoot 'install_tensorrt.ps1')
+    try { & (Join-Path $PSScriptRoot 'prepare_nvapi.ps1') -Proxy '' }
+    catch { Write-Warning "Optional NVIDIA profile SDK not installed: $_" }
 }
 $msbuild = Join-Path $VisualStudio 'MSBuild\Current\Bin\MSBuild.exe'
 if (!(Test-Path -LiteralPath $msbuild)) { throw "MSBuild is missing: $msbuild" }

@@ -44,6 +44,7 @@ struct Params
     double sameBodyGap      = 0.30;  // 同一个人：小框底最多高于大框顶 大框高×0.3
     double matchIou         = 0.20;  // 跨帧认框：IoU ≥ 0.2
     double matchDistK       = 0.60;  // 跨帧认框：中心距 ≤ max(24px, 0.6 × 框宽)
+    double moveX = 0, moveY = 0;     // Mouse counts consumed between consecutive target observations.
 };
 
 // 跨帧锁定记忆（每个推理线程一份，调用方自己保存）
@@ -58,22 +59,34 @@ struct Result
 {
     int  index = -1;    // 选中的候选框下标；-1 = 这一帧不移动
     bool held  = false; // true = 正在「失锁确认」里按住不动
-    bool sameTarget = false; // Matched the previous person, without stealing.
+    bool sameTarget = false; // Consecutive observations of the same person (suitable for velocity).
     int anchor = -1;    // Largest current part: stable motion reference for head/body switching.
 };
 
-// 两个框是不是「同一个人」的两个部位（头挂在身子上）：
-//   水平：小框要有 ≥50% 落在大框的 x 区间里
-//   垂直：小框要「挂」在大框顶部附近（小框底 ≈ 大框顶）。
-//         用这个而不是"有重叠就算"，是为了避免把画面上上下叠着的两个人误判成一个人。
-inline bool sameBody(const Box& a, const Box& b, const Params& p)
+enum class BodyLink { none, upper, lower };
+
+// lockType 是用户设置的优先级。部位的上下关系只由框的位置和形状决定。
+inline BodyLink bodyLink(const Box& a, const Box& b, const Params& p)
 {
+    if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) return BodyLink::none;
+    const double overlapX = (std::min)(a.x + a.w, b.x + b.w) - (std::max)(a.x, b.x);
+    if (overlapX < (std::min)(a.w, b.w) * p.sameBodyOverlap) return BodyLink::none;
+
+    // 腿和上身的高度可能相近，裁剪后还会互换高矮。直接比较上身底和腿顶，
+    // 并要求腿框细长、大部分落在上身宽度内，避免接到侧面或下方的另一人。
+    const Box& torso = a.y < b.y ? a : b;
+    const Box& leg = a.y < b.y ? b : a;
+    if (leg.w <= torso.w * .65 && leg.h >= leg.w * 1.5 &&
+        leg.h >= torso.h * .5 && leg.h <= torso.h * 2 &&
+        overlapX >= leg.w * .8 &&
+        std::abs(torso.y + torso.h - leg.y) <= (std::min)(torso.h, leg.h) * .2)
+        return BodyLink::lower;
+
+    // 保留上部小框在大框内部或贴近顶部的判定。
     // 变量名别用 small / near / far / min / max：Windows 头文件里是宏（small = char）
     const Box& smallBox = (a.h <= b.h) ? a : b;
     const Box& bigBox   = (a.h <= b.h) ? b : a;
-
-    const double overlapX = (std::min)(smallBox.x + smallBox.w, bigBox.x + bigBox.w) - (std::max)(smallBox.x, bigBox.x);
-    if (smallBox.w <= 0.0 || overlapX < smallBox.w * p.sameBodyOverlap) return false;
+    if (overlapX < smallBox.w * p.sameBodyOverlap) return BodyLink::none;
 
     // Detectors can label a head *inside* the full-person box. Require a smaller
     // part in its upper half, substantial containment and horizontal alignment.
@@ -83,10 +96,16 @@ inline bool sameBody(const Box& a, const Box& b, const Params& p)
     if (smallBox.h <= bigBox.h * .55 && smallBox.w <= bigBox.w * .85 &&
         overlapX >= smallBox.w * .8 && overlapY >= smallBox.h * .8 &&
         smallBox.y + smallBox.h * .5 <= bigBox.y + bigBox.h * .5 &&
-        centerGap <= bigBox.w * .35) return true;
+        centerGap <= bigBox.w * .35) return BodyLink::upper;
 
     const double delta = (smallBox.y + smallBox.h) - bigBox.y;   // 小框底 − 大框顶
-    return delta >= -bigBox.h * p.sameBodyGap && delta <= bigBox.h * p.sameBodyTopK;
+    return delta >= -bigBox.h * p.sameBodyGap && delta <= bigBox.h * p.sameBodyTopK
+        ? BodyLink::upper : BodyLink::none;
+}
+
+inline bool sameBody(const Box& a, const Box& b, const Params& p)
+{
+    return bodyLink(a, b, p) != BodyLink::none;
 }
 
 // 跨帧认同一个框：类别相同，且 IoU 够大 或 中心离得够近
@@ -105,6 +124,30 @@ inline bool sameBoxAcrossFrames(const Box& a, const Box& b, const Params& p)
     const double limit = (std::max)(24.0, p.matchDistK * (std::max)(a.w, b.w));
     const double dx = ax - bx, dy = ay - by;
     return (dx * dx + dy * dy) <= limit * limit;
+}
+
+inline bool substitutePart(const Box& a, const Box& b, const Params& p)
+{
+    return a.lockType != b.lockType && a.lockType >= 1 && a.lockType <= 3 &&
+        b.lockType >= 1 && b.lockType <= 3 && sameBody(a, b, p);
+}
+
+inline bool matchesAfterMove(const Box& current, const Memory& memory, const Params& p, double inverseLength2)
+{
+    for (int m = 0; m < memory.count; ++m) {
+        Box old = memory.part[m];
+        const double deltaX = (old.x + old.w * .5) - (current.x + current.w * .5);
+        const double deltaY = (old.y + old.h * .5) - (current.y + current.h * .5);
+        const double travel = (deltaX * p.moveX + deltaY * p.moveY) * inverseLength2;
+        if (travel <= 0) continue;
+        // Allow up to twice the expected travel for an overshoot, with the
+        // ordinary matching tolerance across the ray.
+        const double shift = (std::min)(travel, 2.0);
+        old.x -= shift * p.moveX;
+        old.y -= shift * p.moveY;
+        if (sameBoxAcrossFrames(current, old, p) || substitutePart(current, old, p)) return true;
+    }
+    return false;
 }
 
 // 选靶：返回这一帧该锁哪个框（-1 = 不移动），并维护跨帧记忆
@@ -126,9 +169,8 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
     // ---------------- 把框按「同一个人」聚类（只合并 1/2/3 三档）----------------
     // 注意：不能"只要几何上贴合就并起来"——画面上上下叠着的两个人会顺着
     // 头→别人的身→别人的头 串成一串，锁就跑到别人身上了。
-    // 这里按「贴合程度」（小框底到大框顶的距离）从好到差贪心挂靠，
-    // 且每个框最多挂一个上级、最多被一个下级挂，形成 头→上半身→全身 这样的链。
-    struct Pair { int part, body; double score; };   // Only the populated prefix is read.
+    // 先建立原有的上部关系，再按边缘贴合程度和水平中心距为左右腿分别找归属。
+    struct Pair { int part, body; double score; bool lower; };
     Pair pairs[256];
     int pairCount = 0;
     // A body link needs two different eligible types. Homogeneous frames
@@ -150,13 +192,17 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
             for (int j = i + 1; j < count && pairCount < 256; ++j)
             {
                 if (box[j].lockType > 3 || box[j].lockType == box[i].lockType) continue;
-                if (!sameBody(box[i], box[j], p)) continue;
-                const bool iSmall = (box[i].h <= box[j].h);
+                const auto link = bodyLink(box[i], box[j], p);
+                if (link == BodyLink::none) continue;
                 Pair& pr = pairs[pairCount++];
-                pr.part = iSmall ? i : j;
-                pr.body   = iSmall ? j : i;
-                pr.score = std::fabs((box[pr.part].y + box[pr.part].h) - box[pr.body].y) +
-                    std::fabs(box[pr.part].x + box[pr.part].w * .5 - box[pr.body].x - box[pr.body].w * .5);
+                pr.lower = link == BodyLink::lower;
+                const bool iPart = pr.lower ? box[i].y > box[j].y : box[i].h <= box[j].h;
+                pr.part = iPart ? i : j;
+                pr.body = iPart ? j : i;
+                const Box& part = box[pr.part];
+                const Box& body = box[pr.body];
+                const double seam = pr.lower ? body.y + body.h - part.y : part.y + part.h - body.y;
+                pr.score = std::abs(seam) + std::abs(part.x + part.w * .5 - body.x - body.w * .5);
             }
         }
     }
@@ -175,17 +221,38 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
     }
     else
     {
-        std::sort(pairs, pairs + pairCount,
-            [](const Pair& a, const Pair& b) { return a.score < b.score; });
+        std::sort(pairs, pairs + pairCount, [](const Pair& a, const Pair& b) {
+            return a.lower != b.lower ? !a.lower : a.score < b.score;
+        });
 
-        int group[99], up[99], down[99];
-        for (int i = 0; i < count; ++i) { group[i] = i; up[i] = -1; down[i] = -1; }
+        struct Node {
+            int parent = -1, upper = -1;
+            int legType = 0, legSides = 0;
+        };
+        Node nodes[99];
+        int group[99];
+        for (int i = 0; i < count; ++i) group[i] = i;
         for (int k = 0; k < pairCount; ++k)
         {
             const Pair& pr = pairs[k];
-            if (up[pr.part] >= 0 || down[pr.body] >= 0) continue;
-            up[pr.part] = pr.body;
-            down[pr.body] = pr.part;
+            auto& part = nodes[pr.part];
+            auto& body = nodes[pr.body];
+            if (part.parent >= 0) continue;
+            if (pr.lower) {
+                // 只允许独立的腿框挂到主体，每侧一个。不能通过腿把两个人串起来。
+                if (part.upper >= 0 || part.legSides || body.parent >= 0) continue;
+                const int type = box[pr.part].lockType;
+                if (body.upper >= 0 && (nodes[body.upper].upper >= 0 || box[body.upper].lockType == type)) continue;
+                if (body.legSides && body.legType != type) continue;
+                const int side = box[pr.part].x + box[pr.part].w * .5 < box[pr.body].x + box[pr.body].w * .5 ? 1 : 2;
+                if (body.legSides & side) continue;
+                body.legSides |= side;
+                body.legType = type;
+            } else {
+                if (body.upper >= 0) continue;
+                body.upper = pr.part;
+            }
+            part.parent = pr.body;
             int ri = pr.part; while (group[ri] != ri) ri = group[ri];
             int rj = pr.body; while (group[rj] != rj) rj = group[rj];
             if (ri != rj) group[ri] = rj;
@@ -243,9 +310,7 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
                 for (int m = 0; m < mem.count; ++m) {
                     const auto& old = mem.part[m];
                     const bool sharedPart = sameBoxAcrossFrames(box[i], old, p);
-                    const bool substitute = box[i].lockType >= 1 && box[i].lockType <= 3 &&
-                        old.lockType >= 1 && old.lockType <= 3 && box[i].lockType != old.lockType &&
-                        sameBody(box[i], old, p);
+                    const bool substitute = substitutePart(box[i], old, p);
                     if (!sharedPart && !substitute) continue;
                     const double dx = box[i].x + box[i].w * .5 - old.x - old.w * .5;
                     const double dy = box[i].y + box[i].h * .5 - old.y - old.h * .5;
@@ -254,6 +319,21 @@ inline Result select(const Box* box, int count, const Params& p, Memory& mem)
                     if (score < matchScore) { matchScore = score; locked = k; }
                 }
             }
+        }
+    }
+    if (locked < 0 && mem.count && (p.moveX || p.moveY))
+    {
+        // A completed trajectory can shift the scene farther than the ordinary
+        // box tolerance. Apply this directional match only for a unique cluster.
+        const double inverseLength2 = 1.0 / (p.moveX * p.moveX + p.moveY * p.moveY);
+        for (int k = 0; k < peopleCount; ++k) {
+            const auto& target = box[clusterBest[k]];
+            if (target.distance >= p.lockRange && !(p.moveInBox && target.normRatio <= 1.0)) continue;
+            int part = firstMember[k];
+            while (part >= 0 && !matchesAfterMove(box[part], mem, p, inverseLength2)) part = nextMember[part];
+            if (part < 0) continue;
+            if (locked >= 0) { locked = -1; break; }
+            locked = k;
         }
     }
     if (locked >= 0 && box[clusterBest[locked]].distance >= (double)p.lockRange &&

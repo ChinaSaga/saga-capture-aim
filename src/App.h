@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,7 @@
 #include "FilePaths.h"
 #include "AimProfiles.h"
 #include "RuntimeSettings.h"
+#include "WorkerWake.h"
 #include "ModelStatus.h"
 
 
@@ -44,6 +46,8 @@ struct LockTarget
     int    category = 0;
     int    lockX = 0;          // 锁定位置x
     int    lockY = 0;          // 锁定位置y
+    double moveX = 0;
+    double moveY = 0;
     double normRatio = 0;      // 归一化比例
     double distance = 0;       // 目前距离
     int    lockType = 0;       // 1优先 2其次 3再次 99其它 0空
@@ -66,13 +70,15 @@ struct AppState
 {
     aim_profiles::Store aimProfiles;
     RuntimeSettingsStore settings;
+    WorkerWake screenshotWake, moveWake;
     std::atomic<std::uint64_t> inferenceEpoch{1};
     std::atomic<std::uint64_t> triggerEpoch{0};
     std::atomic<long long> resultFrameTime{0};
     std::uint64_t moveEpoch = 0; // Protected by g_moveLock.
+    std::atomic<std::uint64_t> moveGeneration{1}; // Revokes in-flight steps on loss or newer coordinates.
     long long moveFrameTime = 0; // Protected by g_moveLock.
     std::atomic<std::uint64_t> moveProfileToken{0};
-    std::atomic<std::uint64_t> moveDispatchSequence{0}; // Completed consumer batches, not a calibrated camera displacement.
+    std::atomic<std::uint64_t> moveDispatchSequence{0}; // Completed tracking batches for speed compensation.
     std::int64_t moveDispatchedX=0, moveDispatchedY=0; // Command totals, protected by g_moveLock.
     // ---- 运行控制 ----
     std::atomic<bool> running{ false };        // 全_死循环
@@ -103,12 +109,23 @@ struct AppState
     int   lockRange = 256;                     // 整数_锁定范围
     int   centerRange = 50;                    // 仅优先锁定类别的中心点停移范围 (内部 /100.0)
     mutable std::mutex modelMutex;
+    std::condition_variable engineChanged;
     std::string modelName = "三角洲行动";      // 文本_模型名称，读写须持 modelMutex
     std::string selectedModelName() const {
         std::lock_guard<std::mutex> guard(modelMutex);
         return modelName;
     }
     std::atomic<int> engine{1};                 // 1=NCNN 2=ONNX 3=TensorRT
+    void stopWorkers() {
+        {
+            std::lock_guard lock(modelMutex);
+            running = false;
+        }
+        engineChanged.notify_all();
+        settings.stopWaiters();
+        screenshotWake.stop();
+        moveWake.stop();
+    }
     std::atomic<model_status::State> modelStatus{model_status::State::Idle};
 
     // ---- 锁定类别与位置 ----
@@ -143,7 +160,8 @@ struct AppState
     bool canDraw = false;                      // 集_可以画框
     int drawSize = 0; // Protected by g_drawLock, dimensions of the published boxes.
     int drawWidth = 0;
-    int  moveDx = 0, moveDy = 0;               // 集_移动距离x/y
+    double moveDx = 0, moveDy = 0;
+    double moveGain = 1; // Published with the floating-point movement under g_moveLock.
     std::atomic<int> boxDx{0}, boxDy{0};               // 集_画框距离x/y
     std::atomic<int> nearestDist{ 0 };         // 集_最近距离
     std::atomic<double> prioRatio{0};                      // 集_优先锁定比例
@@ -152,7 +170,7 @@ struct AppState
     bool delayStarted = false;                 // 集_延时启动
     bool aimStarted   = false;                 // 集_自瞄开始
 
-    std::atomic<bool> captureRunning{ false }; // 集_死循环（采集线程是否已启动）
+    std::atomic<bool> captureRunning{ false }; // 本地采集图是否成功运行
 };
 
 extern AppState g;
@@ -163,7 +181,6 @@ extern CONDITION_VARIABLE g_publishedFrameReady;
 extern std::vector<unsigned char> g_frame;
 extern long long g_frameSeq;                  // 全_图片序号
 extern std::atomic<long long> g_lastFrameTime;             // 全_图片上一次接收时间
-extern std::atomic<long long> g_nowMs;                     // 全_现在时间
 
 extern CRITICAL_SECTION g_drawLock;           // L_画框线程许可区
 extern CRITICAL_SECTION g_moveLock;           // L_移动线程许可区
@@ -236,9 +253,9 @@ void makcuState(int key, bool& out);
 bool trajInit();
 bool trajReady();
 bool trajReloadIfChanged();
-void trajMove10(float endX, float endY);
-void trajMove5 (float endX, float endY);
-void trajMove3 (float endX, float endY);
+
+POINT moveWithSteps(float x, float y, int steps,
+    float curveX, float curveY, float curveScale, std::uint64_t trackingGeneration = 0);
 
 // ============================================================================
 //  取帧
@@ -262,7 +279,6 @@ double normRatioRel(int px, int py, int x1, int y1, int x2, int y2);
 void   aimThread(int engineWanted);            // NCNN(1) / ONNX(2) / TensorRT(3)
 void   inferPause(bool paused);                // 暂停/恢复推理线程（切换识别范围用）
 void   mouseMoveThread();                      // 线程_鼠标移动
-void   aimMoveOnce();                          // 接口_鼠标移动
 void   triggerThread();                        // 线程_扳机线程
 
 // ============================================================================

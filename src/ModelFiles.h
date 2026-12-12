@@ -93,6 +93,8 @@ inline std::vector<Model> catalog(const std::filesystem::path& directory, bool i
         }
         const auto path = iterator->path();
         const auto extension = lowercase(path.extension().wstring());
+        if (extension != L".param" && extension != L".bin" &&
+            extension != L".onnx" && extension != L".trt") continue;
         const auto name = path.stem().wstring();
         if (name.empty()) continue;
         const auto key = lowercase(name);
@@ -102,13 +104,13 @@ inline std::vector<Model> catalog(const std::filesystem::path& directory, bool i
         else if (extension == L".trt") files[key].trt = name;
     }
     if (error) throw std::filesystem::filesystem_error("Cannot read model directory", directory, error);
-    std::vector<Model> result;
+    std::map<std::wstring, Model> modelsByName;
     for (const auto& [key, entry] : files) {
         Model model;
         if (!entry.param.empty() && !entry.bin.empty()) model.engineNames[0] = utf8(entry.param);
         model.engineNames[1] = utf8(entry.onnx); model.engineNames[2] = utf8(entry.trt);
         for (const auto& name : model.engineNames) if (!name.empty()) { model.name = name; break; }
-        if (!model.name.empty()) result.push_back(std::move(model));
+        if (!model.name.empty()) modelsByName.emplace_hint(modelsByName.end(), key, std::move(model));
     }
     for (const auto& path : folders) {
         Model model;
@@ -124,14 +126,11 @@ inline std::vector<Model> catalog(const std::filesystem::path& directory, bool i
         if (!any) continue;
         // A folder owns its name, including when a legacy file shares that stem.
         const auto key = lowercase(path.filename().wstring());
-        result.erase(std::remove_if(result.begin(), result.end(), [&](const Model& old) {
-            return lowercase(file_paths::wide(old.name, CP_UTF8)) == key;
-        }), result.end());
-        result.push_back(std::move(model));
+        modelsByName.insert_or_assign(key, std::move(model));
     }
-    std::sort(result.begin(), result.end(), [](const Model& a, const Model& b) {
-        return lowercase(file_paths::wide(a.name, CP_UTF8)) < lowercase(file_paths::wide(b.name, CP_UTF8));
-    });
+    std::vector<Model> result;
+    result.reserve(modelsByName.size());
+    for (auto& [key, model] : modelsByName) result.push_back(std::move(model));
     return result;
 }
 inline std::vector<std::string> list(const std::filesystem::path& directory, int engine) {

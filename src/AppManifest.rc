@@ -1,5 +1,5 @@
 // ============================================================================
-//  AppManifest.rc —— 只给**手工构建**（.workbuddy\build.sh）用的提权清单资源
+//  AppManifest.rc —— 只给**手工构建**（独立手工资源构建）用的提权清单资源
 //
 //  为什么单独一个文件：
 //    MSBuild / VS 那条路由 vcxproj 的 EnableUAC + UACExecutionLevel 自己生成并嵌入清单，

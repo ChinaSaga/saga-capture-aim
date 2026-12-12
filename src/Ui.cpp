@@ -1,7 +1,9 @@
 #include "StartupSession.h"
 #include "App.h"
+#include "CoefficientMove.h"
 #include "BoxController.h"
 #include "RuntimeLog.h"
+#include "EncodedImage.h"
 #include "CaptureTaskUi.h"
 using namespace capture_task_ui;
 #include "AppExit.h"
@@ -41,7 +43,8 @@ static SRWLOCK g_canvasLock = SRWLOCK_INIT;
 static bool g_hasFrame = false;
 // Owned only by the window thread. A repaint must still have complete pixels
 // when the render thread is resizing/annotating the next frame under the lock.
-static unsigned char g_presentPixels[kBoard * kBoard * 4] = {};
+static HBITMAP g_presentDib = nullptr;
+static void* g_presentPixels = nullptr;
 static bool g_hasPresentedFrame = false;
 static double g_imageScale = 1.0;
 static int g_sourceWidth = 0; // Protected by g_canvasLock.
@@ -50,6 +53,12 @@ static int g_imageX = 0, g_imageY = 0;
 static constexpr UINT kSyncPreview = WM_APP + 41;
 static constexpr UINT kSyncSizeCombo = WM_APP + 42;   // 取消时把下拉框显示退回生效值
 static RECT previewRect() { return {kViewX, kViewY, kViewX + kBoard, kViewY + kBoard}; }
+static std::atomic<bool> g_moveTestBusy{false};
+static void updateMoveTestAvailability(HWND window) {
+    const bool enabled = !g_moveTestBusy.load();
+    HWND button = GetDlgItem(window, 102);
+    if (bool(IsWindowEnabled(button)) != enabled) EnableWindow(button, enabled);
+}
 static void textAt(HDC dc, const char* text, RECT rect, HFONT font, COLORREF color,
     UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE) {
     auto old = SelectObject(dc, font);
@@ -138,7 +147,16 @@ static void boardInit()
     bi.biCompression = BI_RGB;
 
     g_dib = CreateDIBSection(g_memDC, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &g_bits, nullptr, 0);
-    SelectObject(g_memDC, g_dib);
+    g_presentDib = CreateDIBSection(g_memDC, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &g_presentPixels, nullptr, 0);
+    if (!g_memDC || !g_dib || !g_presentDib || !SelectObject(g_memDC, g_dib)) {
+        if (g_dib) DeleteObject(g_dib);
+        if (g_presentDib) DeleteObject(g_presentDib);
+        if (g_memDC) DeleteDC(g_memDC);
+        g_memDC = nullptr;
+        g_dib = g_presentDib = nullptr;
+        g_bits = g_presentPixels = nullptr;
+        return;
+    }
 
     // Fixed native-pixel label font; never stretch the text with the source image.
     int fontHeight = -14;
@@ -167,6 +185,8 @@ static void boardDrawPixels(const cv::Mat& image)
         int width = (std::max)(1, (int)std::round(image.cols * g_imageScale));
         int height = (std::max)(1, (int)std::round(image.rows * g_imageScale));
         g_imageX = (kBoard - width) / 2; g_imageY = (kBoard - height) / 2;
+        // A square crop fills the board after scaling, including old overlays.
+        if (width != kBoard || height != kBoard) boardClear();
         static cv::Mat resized;
         const cv::Mat* pixels = &image;
         if (image.cols != width || image.rows != height) {
@@ -194,7 +214,14 @@ static void boardDrawImage(const std::vector<unsigned char>& encoded)
     g_hasFrame = false;
     if (!g_bits || encoded.empty()) return;
     try {
-        auto decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+        encoded_image::BgrView view;
+        cv::Mat decoded;
+        if (encoded_image::topDownBgr(encoded.data(), encoded.size(), view)) {
+            decoded = cv::Mat(view.height, view.width, CV_8UC3,
+                const_cast<unsigned char*>(encoded.data() + view.offset), view.stride);
+        } else {
+            decoded = cv::imdecode(encoded, cv::IMREAD_COLOR);
+        }
         const int size = g.imgSize;
         const int width = g.imgWidth;
         if ((g.adaptiveCapture || g.fullScreenSearch) && size > 0 && width > 0 && decoded.cols >= width && decoded.rows >= size)
@@ -239,7 +266,6 @@ static void canvasDrawImpl(const std::vector<unsigned char>* encoded, const Capt
     first = false;
     if (trace) runtime_log::write("[preview] 首次预览开始");
     boardInit();
-    boardClear();
     if (raw)
         boardDrawPixels(cv::Mat(raw->height, raw->width, CV_8UC3,
             const_cast<unsigned char*>(raw->bmp + 54), raw->stride));
@@ -295,7 +321,7 @@ static void canvasDrawImpl(const std::vector<unsigned char>* encoded, const Capt
             px(halfX + lockRange), py(halfY + lockRange));
         MoveToEx(g_memDC, px(halfX), py(halfY), nullptr);
         EnterCriticalSection(&g_moveLock);
-        const int moveDx = g.moveDx, moveDy = g.moveDy;
+        const double moveDx = g.moveDx, moveDy = g.moveDy;
         LeaveCriticalSection(&g_moveLock);
         LineTo(g_memDC, px(halfX + moveDx), py(halfY + moveDy));
         SelectObject(g_memDC, oldPen); DeleteObject(pen);
@@ -323,12 +349,14 @@ void canvasDrawCapture(const CaptureFrame& frame)
 static void boardPaint(HDC dc)
 {
     const bool show = g.showImg.load();
-    if (show && TryAcquireSRWLockShared(&g_canvasLock)) {
-        if (g_hasFrame && g_bits) {
-            std::memcpy(g_presentPixels, g_bits, sizeof(g_presentPixels));
+    if (show && TryAcquireSRWLockExclusive(&g_canvasLock)) {
+        if (g_hasFrame && SelectObject(g_memDC, g_presentDib) == g_dib) {
+            std::swap(g_dib, g_presentDib);
+            std::swap(g_bits, g_presentPixels);
             g_hasPresentedFrame = true;
+            g_hasFrame = false;
         }
-        ReleaseSRWLockShared(&g_canvasLock);
+        ReleaseSRWLockExclusive(&g_canvasLock);
     }
     if (show && g_hasPresentedFrame) {
         BITMAPINFO bitmap{};
@@ -679,9 +707,27 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 MessageBoxA(h, msg.c_str(), "系统提示", MB_OK);
             }
         }
-        else if (id == 102 && code == BN_CLICKED)     // 按钮_移动10次
+        else if (id == 102 && code == BN_CLICKED)
         {
-            trajMove10(100.0f * g.settings.snapshot().moveFactor, 0.0f);
+            const auto settings = g.settings.snapshot();
+            if (g_moveTestBusy.exchange(true)) break;
+            updateMoveTestAvailability(h);
+            try {
+                std::thread([settings] {
+                    try {
+                        const float referenceDistance = static_cast<float>(coefficient_move::effectiveDistance(100.0));
+                        const float desired = static_cast<float>(coefficient_move::calculate({100.0, 0.0}, settings.moveFactor).x);
+                        moveWithSteps(desired, 0.0f, settings.moveDelay,
+                            referenceDistance, 0.0f, settings.moveFactor);
+                    } catch (...) {
+                        runtime_log::write("Manual movement test failed");
+                    }
+                    g_moveTestBusy = false;
+                }).detach();
+            } catch (...) {
+                g_moveTestBusy = false;
+                updateMoveTestAvailability(h);
+            }
         }
         else if (id == 103 && code == BN_CLICKED)     // 按钮_移动120像素
         {
@@ -830,7 +876,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 SetWindowTextW(h, title.c_str());
                 previousTitle = title;
             }
-            if (trajReloadIfChanged()) EnableWindow(GetDlgItem(h, 102), TRUE);
+            trajReloadIfChanged();
+            updateMoveTestAvailability(h);
             RECT hardware{696, 26, 1056, 56};
             InvalidateRect(h, &hardware, TRUE);
             RECT status{24, 65, 1056, 96};
@@ -1040,11 +1087,11 @@ bool uiCreate(HINSTANCE hInst)
     SetWindowTheme(fullSearch, L"Explorer", nullptr);
     button(106, "本机网络检查", 696, 554);
     button(107, "打开本机调参", 882, 554);
-    button(102, "轨迹测试 · 10 次", 696, 608);
+    button(102, "试移当前档位", 696, 608);
     button(103, "移动 · 120 像素", 882, 608);
     button(104, "点我开始记录人手数据", 696, 666, 360);
     button(105, "点我开始训练人手模型", 696, 720, 360);
-    EnableWindow(GetDlgItem(h, 102), trajReady());
+    updateMoveTestAvailability(h);
     SetTimer(h, 1, 500, nullptr);
 
     // 对齐原版：初始化采集卡成功前，设备和格式下拉框均不可操作。

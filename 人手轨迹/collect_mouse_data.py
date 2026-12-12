@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import random
 import sys
+import tempfile
 
 
 def path_to_rows(path):
@@ -32,11 +33,34 @@ def save_to_csv(path, csv_path):
     return True
 
 
+def save_observed_steps(path, destination):
+    if len(path) < 2:
+        return False
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile('w', newline='', encoding='utf-8', dir=destination.parent,
+                                         prefix=destination.name + '.', suffix='.tmp', delete=False) as output:
+            temporary = Path(output.name)
+            writer = csv.writer(output, lineterminator='\n')
+            writer.writerow(('step', 'dx_px', 'dy_px'))
+            points = iter(path)
+            prev_x, prev_y = next(points)
+            for step, (x, y) in enumerate(points, 1):
+                writer.writerow((step, x - prev_x, prev_y - y))
+                prev_x, prev_y = x, y
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return True
+
+
 class Collector:
     def __init__(self, root, csv_path):
         import tkinter as tk
         self.root, self.csv_path = root, csv_path
         self.n, self.recording, self.mouse_path = 0, False, []
+        self.last_recording = []
         self.ball_radius = 40
         root.title('人手数据记录')
         root.attributes('-fullscreen', True)
@@ -57,13 +81,15 @@ class Collector:
         self.blue_center = self.spawn_blue_ball()
         self.canvas.create_text(self.width // 2, 35, text='点击红球开始 → 移动到蓝球，再点击结束',
                                 fill='white', font=('Microsoft YaHei', 24))
-        self.canvas.create_text(self.width // 2, 80, text='按 Esc 或 Q 退出，已完成的记录自动保存',
+        self.canvas.create_text(self.width // 2, 80, text='按 S 导出上一笔实测位移，按 Esc 或 Q 退出',
                                 fill='gray', font=('Microsoft YaHei', 18))
         self.canvas.bind('<Motion>', self.motion)
         self.canvas.bind('<Button-1>', self.click)
         root.bind('<Escape>', lambda event: root.destroy())
         root.bind('<q>', lambda event: root.destroy())
         root.bind('<Q>', lambda event: root.destroy())
+        root.bind('<KeyRelease-s>', self.export_last)
+        root.bind('<KeyRelease-S>', self.export_last)
         root.focus_force()
 
     def spawn_blue_ball(self):
@@ -105,9 +131,23 @@ class Collector:
             except OSError as error:
                 from tkinter import messagebox
                 messagebox.showerror('保存失败', f'无法保存到 {self.csv_path}\n{error}', parent=self.root)
+            self.last_recording = self.mouse_path
+            if self.last_recording[-1] != position:
+                self.last_recording.append(position)
             self.mouse_path = []
             # Update the hit-test position even when a short path was rejected.
             self.blue_center = self.spawn_blue_ball()
+
+    def export_last(self, event):
+        if self.recording or not self.last_recording:
+            return
+        destination = self.csv_path.with_name('上一笔实测位移.csv')
+        try:
+            if save_observed_steps(self.last_recording, destination):
+                self.label.config(text=f'本次记录：{self.n}　已导出 {len(self.last_recording) - 1} 段实测位移')
+        except OSError as error:
+            from tkinter import messagebox
+            messagebox.showerror('导出失败', f'无法保存到 {destination}\n{error}', parent=self.root)
 
 
 def main():

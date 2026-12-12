@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <bit>
 #include <limits>
+#include <mutex>
+#include <thread>
 
 AppState g;
 
@@ -18,7 +20,6 @@ CONDITION_VARIABLE g_publishedFrameReady = CONDITION_VARIABLE_INIT;
 std::vector<unsigned char> g_frame;
 long long g_frameSeq = 0;
 std::atomic<long long> g_lastFrameTime{0};
-std::atomic<long long> g_nowMs{0};
 
 CRITICAL_SECTION g_drawLock;
 CRITICAL_SECTION g_moveLock;
@@ -272,15 +273,43 @@ bool trajReloadIfChanged()
     return loaded;
 }
 
-// The learned curve supplies cumulative positions. Preserve every integer
-// count through grouped dispatch instead of rounding and discarding each group.
-static void trajMove(float endX,float endY,int groups) {
-    if(!g_trajReady) return;
-    float curve[20]={};saga::mc_calc(endX,endY,curve);
-    trajectory_steps::emit(endX,endY,curve,groups,
-        [](int x,int y){boxMove(x,y);},
+// The learned curve supplies cumulative positions. Preserve integer counts
+// through grouped dispatch and report only successful device writes.
+POINT moveWithSteps(float endX, float endY, int groups, float curveX, float curveY,
+                    float curveScale, std::uint64_t trackingGeneration) {
+    static std::mutex dispatchMutex;
+    std::unique_lock dispatchLock(dispatchMutex, std::defer_lock);
+    const bool automatic = trackingGeneration != 0;
+    if (automatic) {
+        if (!dispatchLock.try_lock()) return {};
+    } else {
+        dispatchLock.lock();
+    }
+    long long frameTime = 0;
+    std::uint64_t epoch = 0, profileToken = 0;
+    if (automatic) {
+        EnterCriticalSection(&g_moveLock);
+        frameTime = g.moveFrameTime;
+        epoch = g.moveEpoch;
+        profileToken = g.moveProfileToken;
+        LeaveCriticalSection(&g_moveLock);
+    }
+    const auto cancelled = [&] {
+        const auto now = nowMs();
+        return !g.running || !g.aimKeyDown || g.inferPaused || g.moveGeneration != trackingGeneration ||
+            g.inferenceEpoch != epoch || g.aimProfiles.token() != profileToken ||
+            now - g_lastFrameTime >= 125 || now - frameTime >= 125;
+    };
+    if (automatic && cancelled()) return {};
+    float curve[20] = {};
+    const bool learned = g_trajReady.load();
+    if (learned) saga::mc_calc(curveX,curveY,curve);
+    trajectory_steps::prepare(endX,endY,curve,curveScale,learned);
+    const auto actual = trajectory_steps::emit(endX,endY,curve,groups,
+        [&](int x,int y) {
+            if (automatic && cancelled()) return false;
+            return boxMove(x,y);
+        },
         []{if(boxLastMoveNeedsDelay())hiSleep(0.885);});
+    return {actual.x, actual.y};
 }
-void trajMove10(float x,float y){trajMove(x,y,10);}
-void trajMove5(float x,float y){trajMove(x,y,5);}
-void trajMove3(float x,float y){trajMove(x,y,3);}

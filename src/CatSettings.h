@@ -6,6 +6,7 @@
 struct CatSettings {
     std::string ip, port, uuid;
     bool enabled = false;
+    bool legacy12 = false;
 };
 
 inline bool validCatSettings(const CatSettings& s) {

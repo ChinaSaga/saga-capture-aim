@@ -212,14 +212,15 @@ int main() {
         Peer peer;
         {
             cat::Device wrongKey;
-            check(wrongKey.connect("127.0.0.1", peer.port(), "ffffffff", 40) != cat::ErrorCode::SUCCESS, "wrong UUID cannot connect");
+            check(wrongKey.connect("127.0.0.1", peer.port(), "ffffffff", 40, cat::Protocol::Cat12) != cat::ErrorCode::SUCCESS, "wrong UUID cannot connect");
         }
         boxMove(2, 3); boxDown(1); boxUp(1);
         check(boxLastMoveNeedsDelay(), "MAKCU retains movement pacing");
         check(makcuMoves == 1 && makcuDowns == 1 && makcuUps == 1 && boxButtonState(2), "MAKCU default route");
         check(!boxKeyState(1030) && !boxKeyState(1001), "MAKCU never substitutes local keyboard state");
         auto session = std::make_shared<CatSession>();
-        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100) == cat::ErrorCode::SUCCESS, "CAT handshake");
+        session->legacy12 = true;
+        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100, cat::Protocol::Cat12) == cat::ErrorCode::SUCCESS, "CAT handshake");
         check(session->device.startMonitor(0, 100) == cat::ErrorCode::SUCCESS, "ephemeral monitor port handshake");
         boxDown(1);
         switchRoute(session);
@@ -250,6 +251,13 @@ int main() {
         eventually([] { return !boxButtonState(1); }, 500, "CAT physical up monitor");
         peer.button(true, 2);
         eventually([] { return boxButtonState(2); }, 500, "CAT right down monitor");
+        const auto rightDownRevision = session->device.inputRevision();
+        peer.button(true, 2);
+        peer.keyboard(30, true);
+        eventually([] { return boxKeyState(1030); }, 500, "keyboard edge after repeated mouse report");
+        check(session->device.inputRevision() == rightDownRevision + 1, "unchanged button report does not wake idle scans");
+        peer.keyboard(30, false);
+        eventually([] { return !boxKeyState(1030); }, 500, "keyboard release before hotkey scan");
         g.crossTrack = false;
         g.running = true;
         hotkeyThread();
@@ -307,7 +315,24 @@ int main() {
         check(pendingKeyboardReleases.none() && peer.snapshot().back()[0] == 4 && peer.snapshot().back()[3] == 0, "reconnect releases keyboard before use");
         g.rangePressKey = 1057;
         keyboardTick(GetTickCount64(), 50, 75);
+        boxSetRangePressActive(false);
+        keyboardTick(GetTickCount64(), 50, 75);
+        std::thread repeatWorker(keyboardWorker);
+        try {
+            const auto before = peer.snapshot().size();
+            boxSetRangePressActive(true);
+            eventually([&] { return peer.snapshot().size() > before; }, 500, "idle keyboard worker wakes on activation");
+            boxSetRangePressActive(false);
+            eventually([&] { return peer.snapshot().back()[3] == 0; }, 500, "worker releases on physical up");
+            boxSetRangePressActive(true);
+            eventually([&] { return peer.snapshot().back()[3] == 1; }, 500, "second activation reaches peer");
+        } catch (...) {
+            boxStopKeyboard();
+            repeatWorker.join();
+            throw;
+        }
         boxStopKeyboard();
+        repeatWorker.join();
         check(!repeatHeld && peer.snapshot().back()[3] == 0, "application exit releases held keyboard");
         auto stoppedCount = peer.snapshot().size();
         keyboardTick(GetTickCount64(), 50, 75);
@@ -326,13 +351,13 @@ int main() {
         peer.dropMonitor = false;
         check(session->device.startMonitor(0, 100) == cat::ErrorCode::SUCCESS, "monitor restart after failure");
         session->device.disconnect();
-        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100) == cat::ErrorCode::SUCCESS, "reconnect socket lifecycle");
+        check(session->device.connect("127.0.0.1", peer.port(), "1234abcd", 100, cat::Protocol::Cat12) == cat::ErrorCode::SUCCESS, "reconnect socket lifecycle");
         session.reset();
 
         // Exercise the production background worker, including timeout/fallback
         // and a settings change that disables further CAT connections.
         { std::lock_guard<std::mutex> lock(settingsMutex);
-          settings = {"127.0.0.1", std::to_string(peer.port()), "1234abcd", true}; ++settingsVersion; }
+          settings = {"127.0.0.1", std::to_string(peer.port()), "1234abcd", true, true}; ++settingsVersion; }
         g.running = true;
         std::thread worker(catWorker);
         try {

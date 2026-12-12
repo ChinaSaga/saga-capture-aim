@@ -1,12 +1,13 @@
 #pragma once
 
+#include "SimdCapabilities.h"
 #include <immintrin.h>
-#include <intrin.h>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 
-// AVX2 baseline, with guarded AVX-512F/BW entry points on capable CPU/OS pairs.
+// AVX2 baseline with guarded AVX-512BW and VBMI kernels.
 // All converters preserve the original 16.16 coefficients and rounding exactly.
 namespace capture_pixels {
 
@@ -25,13 +26,7 @@ inline bool wide_vectors_available() {
             char mode[2]{};
             if (getenv_s(&length, mode, sizeof(mode), "SAGA_CAPTURE_AVX512") == 0 && mode[0] == '0') return false;
         }
-        int regs[4]{};
-        __cpuid(regs, 0);
-        if (regs[0] < 7) return false;
-        __cpuidex(regs, 1, 0);
-        if ((regs[2] & (1 << 27)) == 0 || (_xgetbv(0) & 0xe6) != 0xe6) return false;
-        __cpuidex(regs, 7, 0);
-        return (static_cast<unsigned>(regs[1]) & 0x40010000u) == 0x40010000u; // AVX-512F + BW.
+        return simd::avx512().byteWord;
     }();
     return supported;
 }
@@ -416,6 +411,119 @@ __declspec(noinline) void two_rows_wide(const unsigned char* source0, const unsi
     }
 }
 
+// packus works within 128-bit lanes: eight B bytes followed by eight G
+// bytes in the first vector, eight R bytes repeated in the second vector.
+template<unsigned FirstByte>
+constexpr auto bgr32_indices() {
+    std::array<unsigned char, 64> indices{};
+    for (unsigned i = 0; i < indices.size(); ++i) {
+        const unsigned pixel = ((FirstByte + i) / 3) % 32;
+        const unsigned channel = (FirstByte + i) % 3;
+        indices[i] = static_cast<unsigned char>(pixel / 8 * 16 + pixel % 8 +
+            (channel == 1 ? 8 : channel == 2 ? 64 : 0));
+    }
+    return indices;
+}
+
+// Each dword holds one chroma pair. Keep the signed high word of each
+// rounded 16.16 sum and interleave even/odd pixels before saturation.
+__forceinline __m512i channel_pairs(__m512i evenY, __m512i oddY, __m512i chroma) {
+    const __m512i even = _mm512_add_epi32(evenY, chroma);
+    const __m512i odd = _mm512_add_epi32(oddY, chroma);
+    return _mm512_mask_blend_epi16(0xaaaaaaaa, _mm512_srli_epi32(even, 16), odd);
+}
+
+struct Chroma32 { __m512i blue, green, red; };
+
+__forceinline Chroma32 chroma32(__m512i u, __m512i v, const Coefficients& c) {
+    // Fold the chroma offsets and rounding into the contributions shared by
+    // adjacent pixels. All arithmetic remains 16.16.
+    const __m512i blueBias = _mm512_set1_epi32(32768 - c.uvOffset * c.blueU);
+    const __m512i greenBias = _mm512_set1_epi32(32768 - c.uvOffset * (c.greenU + c.greenV));
+    const __m512i redBias = _mm512_set1_epi32(32768 - c.uvOffset * c.redV);
+    return {
+        _mm512_add_epi32(blueBias, _mm512_mullo_epi32(u, _mm512_set1_epi32(c.blueU))),
+        _mm512_add_epi32(greenBias, _mm512_add_epi32(_mm512_mullo_epi32(u, _mm512_set1_epi32(c.greenU)),
+            _mm512_mullo_epi32(v, _mm512_set1_epi32(c.greenV)))),
+        _mm512_add_epi32(redBias, _mm512_mullo_epi32(v, _mm512_set1_epi32(c.redV)))
+    };
+}
+
+__forceinline void store_bgr32(__m512i even, __m512i odd, const Chroma32& uv,
+    unsigned char* output, const Coefficients& c) {
+    even = _mm512_mullo_epi32(even, _mm512_set1_epi32(c.y));
+    odd = _mm512_mullo_epi32(odd, _mm512_set1_epi32(c.y));
+    const __m512i bg = _mm512_packus_epi16(channel_pairs(even, odd, uv.blue), channel_pairs(even, odd, uv.green));
+    const __m512i r = channel_pairs(even, odd, uv.red);
+    const __m512i rr = _mm512_packus_epi16(r, r);
+    alignas(64) static constexpr auto first = bgr32_indices<0>();
+    alignas(64) static constexpr auto last = bgr32_indices<64>();
+    _mm512_storeu_si512(output, _mm512_permutex2var_epi8(bg, _mm512_load_si512(first.data()), rr));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + 64), _mm512_castsi512_si256(
+        _mm512_permutex2var_epi8(bg, _mm512_load_si512(last.data()), rr)));
+}
+
+template<bool TenBit>
+__forceinline void store_planar32(const unsigned char* source, unsigned char* output,
+    const Chroma32& uv, const Coefficients& c) {
+    if constexpr (TenBit) {
+        const __m512i pairs = _mm512_subs_epu16(_mm512_srli_epi16(_mm512_loadu_si512(source), 6),
+            _mm512_set1_epi16(static_cast<short>(c.yOffset)));
+        store_bgr32(_mm512_and_si512(pairs, _mm512_set1_epi32(0xffff)), _mm512_srli_epi32(pairs, 16), uv, output, c);
+    } else {
+        const __m256i luma = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(source));
+        const __m512i pairs = _mm512_cvtepu16_epi32(_mm256_subs_epu8(luma,
+            _mm256_set1_epi8(static_cast<char>(c.yOffset))));
+        store_bgr32(_mm512_and_si512(pairs, _mm512_set1_epi32(0xff)), _mm512_srli_epi32(pairs, 8), uv, output, c);
+    }
+}
+
+template<bool TenBit, bool SwapUV>
+__declspec(noinline) void two_rows_vbmi(const unsigned char* source0, const unsigned char* source1,
+    const unsigned char* chroma, int left, int count, unsigned char* output0, unsigned char* output1,
+    const Coefficients& conversion) {
+    constexpr int bpp = TenBit ? 2 : 1;
+    const Coefficients c = conversion;
+    if (left & 1) {
+        planar_row<TenBit, SwapUV>(source0, chroma, left, 1, output0, c);
+        planar_row<TenBit, SwapUV>(source1, chroma, left, 1, output1, c);
+        ++left; --count; output0 += 3; output1 += 3;
+    }
+    source0 += left * bpp; source1 += left * bpp; chroma += left * bpp;
+    while (count >= 32) {
+        __m512i first, second;
+        if constexpr (TenBit) {
+            const __m512i uv = _mm512_loadu_si512(chroma);
+            first = _mm512_and_si512(_mm512_srli_epi32(uv, 6), _mm512_set1_epi32(1023));
+            second = _mm512_srli_epi32(uv, 22);
+        } else {
+            const __m512i uv = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(chroma)));
+            first = _mm512_and_si512(uv, _mm512_set1_epi32(255));
+            second = _mm512_srli_epi32(uv, 8);
+        }
+        const Chroma32 uv = chroma32(SwapUV ? second : first, SwapUV ? first : second, c);
+        store_planar32<TenBit>(source0, output0, uv, c);
+        store_planar32<TenBit>(source1, output1, uv, c);
+        source0 += 32 * bpp; source1 += 32 * bpp; chroma += 32 * bpp;
+        output0 += 96; output1 += 96; count -= 32;
+    }
+    if (count) two_rows<TenBit, SwapUV>(source0, source1, chroma, 0, count, output0, output1, c);
+}
+
+template<class Kernel>
+inline Kernel select_kernel(int left, int count, Kernel avx2, Kernel wide, Kernel vbmi) {
+    if (count >= 16 + (left & 1) && wide_vectors_available()) {
+        if (count >= 32 + (left & 1) && simd::avx512().bytePermute) return vbmi;
+        return wide;
+    }
+    return avx2;
+}
+
+template<bool TenBit, bool SwapUV>
+inline auto select_row_pair(int left, int count) {
+    return select_kernel(left, count, &two_rows<TenBit, SwapUV>, &two_rows_wide<TenBit, SwapUV>, &two_rows_vbmi<TenBit, SwapUV>);
+}
+
 __declspec(noinline) inline void yuy2_row_wide(const unsigned char* source, int left, int count,
     unsigned char* output, const Coefficients& c) {
     if ((left & 1) && count) {
@@ -443,12 +551,32 @@ __declspec(noinline) inline void yuy2_row_wide(const unsigned char* source, int 
     if (count) yuy2_row_avx2(source, 0, count, output, c);
 }
 
+__declspec(noinline) inline void yuy2_row_vbmi(const unsigned char* source, int left, int count,
+    unsigned char* output, const Coefficients& conversion) {
+    const Coefficients c = conversion;
+    if (left & 1) {
+        yuy2_row_avx2(source, left, 1, output, c);
+        ++left; --count; output += 3;
+    }
+    source += left * 2;
+    const __m512i mask = _mm512_set1_epi32(255);
+    while (count >= 32) {
+        const __m512i packed = _mm512_loadu_si512(source); // Y0 U Y1 V
+        const Chroma32 uv = chroma32(_mm512_and_si512(_mm512_srli_epi32(packed, 8), mask),
+            _mm512_srli_epi32(packed, 24), c);
+        const __m512i luma = _mm512_subs_epu8(packed, _mm512_set1_epi8(static_cast<char>(c.yOffset)));
+        store_bgr32(_mm512_and_si512(luma, mask), _mm512_and_si512(_mm512_srli_epi32(luma, 16), mask), uv, output, c);
+        source += 64; output += 96; count -= 32;
+    }
+    if (count) yuy2_row_avx2(source, 0, count, output, c);
+}
+
 } // namespace detail
 
 __forceinline void yuy2_row(const unsigned char* source, int left, int count,
     unsigned char* output, const Coefficients& c) {
-    if (count >= 16 + (left & 1) && detail::wide_vectors_available()) detail::yuy2_row_wide(source, left, count, output, c);
-    else yuy2_row_avx2(source, left, count, output, c);
+    const auto convert = detail::select_kernel(left, count, &yuy2_row_avx2, &detail::yuy2_row_wide, &detail::yuy2_row_vbmi);
+    convert(source, left, count, output, c);
 }
 
 // source0 and source1 must belong to the same 4:2:0 chroma row. The caller
@@ -456,22 +584,19 @@ __forceinline void yuy2_row(const unsigned char* source, int left, int count,
 __forceinline void nv12_two_rows(const unsigned char* source0, const unsigned char* source1,
     const unsigned char* chroma, int left, int count, unsigned char* output0, unsigned char* output1,
     const Coefficients& c) {
-    if (count >= 16 + (left & 1) && detail::wide_vectors_available()) detail::two_rows_wide<false, false>(source0, source1, chroma, left, count, output0, output1, c);
-    else detail::two_rows<false, false>(source0, source1, chroma, left, count, output0, output1, c);
+    detail::select_row_pair<false, false>(left, count)(source0, source1, chroma, left, count, output0, output1, c);
 }
 
 __forceinline void nv21_two_rows(const unsigned char* source0, const unsigned char* source1,
     const unsigned char* chroma, int left, int count, unsigned char* output0, unsigned char* output1,
     const Coefficients& c) {
-    if (count >= 16 + (left & 1) && detail::wide_vectors_available()) detail::two_rows_wide<false, true>(source0, source1, chroma, left, count, output0, output1, c);
-    else detail::two_rows<false, true>(source0, source1, chroma, left, count, output0, output1, c);
+    detail::select_row_pair<false, true>(left, count)(source0, source1, chroma, left, count, output0, output1, c);
 }
 
 __forceinline void p010_two_rows(const unsigned char* source0, const unsigned char* source1,
     const unsigned char* chroma, int left, int count, unsigned char* output0, unsigned char* output1,
     const Coefficients& c) {
-    if (count >= 16 + (left & 1) && detail::wide_vectors_available()) detail::two_rows_wide<true, false>(source0, source1, chroma, left, count, output0, output1, c);
-    else detail::two_rows<true, false>(source0, source1, chroma, left, count, output0, output1, c);
+    detail::select_row_pair<true, false>(left, count)(source0, source1, chroma, left, count, output0, output1, c);
 }
 
 } // namespace capture_pixels

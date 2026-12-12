@@ -18,6 +18,7 @@ int main() {
                 pixels[i] = static_cast<unsigned char>(i * 17 + 53);
             const size_t plane = size_t(stride) * height;
             std::vector<float> expected(plane * 3, -1.0f), actual = expected;
+            std::vector<uint16_t> half(plane * 3, tensorPixel<uint16_t>(-1.0f));
             constexpr float normalization = 1.0f / 255.0f;
             for (int y = 0; y < height; ++y)
                 for (int x = 0; x < width; ++x)
@@ -30,9 +31,17 @@ int main() {
                 std::cerr << "conversion mismatch: width=" << width << " padding=" << padding << '\n';
                 return 1;
             }
+            bgrToRgbPlanes(pixels.data(), width, height, sourceStride,
+                half.data(), half.data() + plane, half.data() + 2 * plane, stride);
+            for (size_t i = 0; i < half.size(); ++i) {
+                if (half[i] != tensorPixel<uint16_t>(expected[i])) {
+                    std::cerr << "FP16 mismatch: width=" << width << " padding=" << padding << '\n';
+                    return 1;
+                }
+            }
         }
     }
-    std::cout << "Exact scalar equivalence and row-padding preservation passed (56 layouts).\n";
+    std::cout << "Exact FP32/FP16 scalar equivalence and row-padding preservation passed (56 layouts).\n";
     for (int width : {320, 640, 1280}) {
         const size_t plane = size_t(width) * width;
         std::vector<unsigned char> pixels(plane * 3, 117);

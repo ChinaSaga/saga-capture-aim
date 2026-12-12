@@ -25,12 +25,25 @@ struct BenchDetection { cv::Rect box; int classId; float conf; };
 class BenchDetector {
     std::vector<BenchDetection> dets;
 public:
-    BenchDetector(const std::string& param,const std::string& bin,bool gpu) {
+    BenchDetector(const std::filesystem::path& param,const std::filesystem::path& bin,bool gpu) {
         if(saga::ncnn_create(param.c_str(),bin.c_str(),gpu?1:0,0)!=0) throw std::runtime_error(saga::ncnn_last_error());
     }
     ~BenchDetector(){ saga::ncnn_destroy(); }
     void setMaxDetections(int) {}
-    void describe(){ std::cout<<"NCNN input="<<imgWH<<"x"<<imgWH<<" use_fp16_packed="<<g_net->opt.use_fp16_packed<<" storage="<<g_net->opt.use_fp16_storage<<" arithmetic="<<g_net->opt.use_fp16_arithmetic<<"\n"; ncnn::Mat input(imgWH,imgWH,3); input.fill(0.f);auto ex=g_net->create_extractor();ex.input(g_inputIndex,input);ncnn::Mat out;ex.extract(g_outputIndex,out);std::cout<<"output w="<<out.w<<" h="<<out.h<<" c="<<out.c<<" elemsize="<<out.elemsize<<" classes="<<out.h-4<<"\n"; }
+    void describe() {
+        const auto& model = *activeModel;
+        const auto& opt = model.net->opt;
+        std::cout << "NCNN input=" << model.imgWH << 'x' << model.imgWH
+                  << " use_fp16_packed=" << opt.use_fp16_packed << " storage=" << opt.use_fp16_storage
+                  << " arithmetic=" << opt.use_fp16_arithmetic << '\n';
+        ncnn::Mat input(model.imgWH, model.imgWH, 3), output;
+        input.fill(0.f);
+        auto extractor = model.net->create_extractor();
+        if (extractor.input(model.inputIndex, input) || extractor.extract(model.outputIndex, output))
+            throw std::runtime_error("NCNN output inspection failed");
+        std::cout << "output w=" << output.w << " h=" << output.h << " c=" << output.c
+                  << " elemsize=" << output.elemsize << " classes=" << output.h - 4 << '\n';
+    }
     const std::vector<BenchDetection>& timed(const cv::Mat& image,Timing& t){DetectObject objs[99];auto begin=Clock::now();int n=ncnnDetectBgr(image.data,image.cols,image.rows,image.step,.25f,.45f,objs);auto end=Clock::now();if(n<0)throw std::runtime_error("NCNN detect failed");t={std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::quiet_NaN(),elapsed(begin,end)};dets.clear();for(int i=0;i<n;++i){auto& d=objs[i];dets.push_back({cv::Rect(int(std::lround(d.x)),int(std::lround(d.y)),int(std::lround(d.width)),int(std::lround(d.height))),d.label,d.prob});}return dets;}
     void detectBorrowed(const cv::Mat& image,float,float){Timing t;timed(image,t);}
 };
@@ -113,10 +126,13 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "dataset=" << paths.size() << " sampled=" << images.size() << " crop=" << crop
                   << " rounds=" << rounds << " conf=0.25 iou=0.45 maxDetections=99 cvThreads=" << cv::getNumThreads() << '\n';
         const auto loadStart = Clock::now();
-        auto bin=std::filesystem::path(argv[1]);bin.replace_extension(L".bin");BenchDetector detector(ansi(argv[1]), ansi(bin.wstring()), std::stoi(argv[7]) != 0);
+        auto bin = std::filesystem::path(argv[1]);
+        bin.replace_extension(L".bin");
+        BenchDetector detector(argv[1], bin, std::stoi(argv[7]) != 0);
+        const double loadMs = elapsed(loadStart, Clock::now());
         detector.setMaxDetections(99);
         detector.describe();
-        std::cout << "load_ms=" << elapsed(loadStart, Clock::now()) << '\n';
+        std::cout << "load_ms=" << loadMs << '\n';
         for (int i = 0; i < 50; ++i) detector.detectBorrowed(images[i % images.size()], 0.25f, 0.45f);
         std::ofstream csv(std::filesystem::path(std::wstring(argv[6]) + L".csv"));
         std::ofstream output(std::filesystem::path(std::wstring(argv[6]) + L".detections.bin"), std::ios::binary);

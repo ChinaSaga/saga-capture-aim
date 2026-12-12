@@ -6,29 +6,29 @@
 // ============================================================================
 void hotkeyThread()
 {
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         BoxInputScan input;
         const auto readKey = [&](int key, bool& state) {
             state = input.keyDown(key);
         };
-        const auto config = g.aimProfiles.config();
-        const int active = aim_profiles::select(config.config, [&](int key) {
+        auto config = g.aimProfiles.config();
+        const bool alwaysOn = config.config.alwaysOn;
+        config.config.alwaysOn = false;
+        const int physical = aim_profiles::select(config.config, [&](int key) {
             bool pressed = false;
             readKey(key, pressed);
             return pressed;
         });
-        g.aimKeyDown = g.aimProfiles.activate(active, config.revision);
+        const bool held = g.aimProfiles.activate(alwaysOn ? 0 : physical, config.revision);
+        const bool wasHeld = g.aimKeyDown.exchange(held);
+        if (held && !wasHeld) g.screenshotWake.notify();
+        if (!held && wasHeld) g.moveWake.notify();
         // Repeat only while a configured aim key is physically held, even in always-on mode.
-        auto physicalConfig = config.config;
-        physicalConfig.alwaysOn = false;
-        g.aimPhysicalDown = aim_profiles::select(physicalConfig, [&](int key) {
-                bool pressed = false;
-                readKey(key, pressed);
-                return pressed;
-            }) >= 0;
-        g.rangePressActive = g.rangePressKey.load() > 1000 && g.aimPhysicalDown.load();
+        g.aimPhysicalDown = physical >= 0;
+        boxSetRangePressActive(g.rangePressKey.load() > 1000 && g.aimPhysicalDown.load());
 
         // 准星追踪（原版为"只置真不自动复位"的锁存行为，由准星监控线程复位）
         bool track = g.crossTrack.load();
@@ -46,6 +46,9 @@ void hotkeyThread()
         g.triggerDown = tdown;
 
         sleepMs(2);
+        // CAT button edges wake idle scans. Held inputs keep the active cadence.
+        if (!alwaysOn && physical < 0 && !track && !tdown && g.running.load())
+            input.waitWhileIdle();
     }
 }
 
@@ -56,9 +59,10 @@ void crosshairWatchThread()
 {
     bool first = true;
     RunTimer timer;
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         if (settings.aimContinuous)
         {
             if (g.aimKeyDown.load())
@@ -93,7 +97,6 @@ void campWatchThread()
     RunTimer t;
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
         if (g.camp.load() != 0)
         {
             bool st = false;
@@ -129,9 +132,10 @@ void campWatchThread()
 void lockTypeUpdateThread()
 {
     int lastCamp = 0;
+    RuntimeSettingsStore::Reader settingsReader(g.settings);
     while (g.running.load())
     {
-        const auto settings = g.settings.snapshot();
+        const auto& settings = settingsReader.get();
         int camp = g.camp.load();
         const bool* src = nullptr;
 

@@ -1,20 +1,32 @@
 #include "cat_net_core.h"
 
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+
 #include <iostream>
 #include <thread>
+#include <charconv>
+#include <chrono>
 
 CatNetCore::CatNetCore() : read_io_context(), send_io_context(), read_socket(read_io_context), send_socket(send_io_context) {
 }
 
 CatNetCore::~CatNetCore() { closeMonitor(); }
 
-CatNetCore::ErrorCode CatNetCore::init(const std::string& box_ip, int box_port, const std::string& uuid, int milliseconds) {
+CatNetCore::ErrorCode CatNetCore::init(const std::string& box_ip, int box_port, const std::string& uuid,
+                                      int milliseconds, cat::Protocol protocol) {
     try {
         closeMonitor();
         asio::error_code ignored;
         send_socket.close(ignored);
         is_init = false;
-        m_key = expandTo16Bytes(uuid);
+        protocol_ = protocol;
+        const auto parsed = std::from_chars(uuid.data(), uuid.data() + uuid.size(), uuid_, 16);
+        if (uuid.size() != 8 || parsed.ec != std::errc{} || parsed.ptr != uuid.data() + uuid.size() ||
+            box_port <= 0 || box_port > 65535) return INIT_FAILED;
+        sequence_ = injectedButtons_ = 0;
+        injectedKeys_ = {};
+        if (protocol_ == cat::Protocol::Cat12) m_key = expandTo16Bytes(uuid);
         box_endpoint = asio::ip::udp::endpoint(asio::ip::make_address(box_ip), box_port);
         send_socket.open(asio::ip::udp::v4());
         send_socket.bind(asio::ip::udp::endpoint(asio::ip::udp::v4(), 0));
@@ -72,7 +84,9 @@ CatNetCore::ErrorCode CatNetCore::monitor(int server_port, int milliseconds) {
 }
 
 void CatNetCore::closeMonitor() {
-    is_monitor = false;
+    const bool active = is_monitor.exchange(false);
+    if (active && protocol_ == cat::Protocol::Km20 && is_init)
+        sendCmd({.cmd = CMD_MONITOR}, 30); // Stop sending reports to the retired local port.
     read_io_context.stop();
     if (read_io_context_thread.joinable()) read_io_context_thread.join();
     asio::error_code ignored;
@@ -88,6 +102,10 @@ void CatNetCore::closeMonitor() {
 }
 
 void CatNetCore::hidHandle(std::size_t receive_len) {
+    if (protocol_ == cat::Protocol::Km20) {
+        kmReport(receive_len);
+        return;
+    }
     if (receive_len < AES_BLOCK_SIZE) {
         return;
     }
@@ -96,19 +114,71 @@ void CatNetCore::hidHandle(std::size_t receive_len) {
     int len = aes128CBCDecrypt(encrypt_buf, static_cast<int>(receive_len), m_key.data(), buf);
     
     HidData hid_data{};
-    if (len >= sizeof(HidData)) {
+    if (len >= static_cast<int>(sizeof(HidData))) {
         std::memcpy(&hid_data, buf, sizeof(HidData));
     }
     else {
         return;
     }
 
-    std::lock_guard<std::mutex> state(state_mutex);
+    std::unique_lock state(state_mutex);
+    const auto& mouse = hid_data.mouse_data;
+    const auto& keyboard = hid_data.keyboard_data;
+    const bool changed = (mouse.code >= 0x110 && mouse.code <= 0x114 &&
+        mouse_state.isKeyPressed(mouse.code) != (mouse.value != 0)) ||
+        (keyboard.code > 0 && keyboard.code < 128 &&
+        keyboard_state.isKeyPressed(keyboard.code) != (keyboard.value != 0));
     mouse_state.updateKeyState(hid_data.mouse_data.code, hid_data.mouse_data.value);
     mouse_state.updateAxis(hid_data.mouse_data.mouseEvent.x, hid_data.mouse_data.mouseEvent.y, hid_data.mouse_data.mouseEvent.wheel);
 
     keyboard_state.updateKeyState(hid_data.keyboard_data.code, hid_data.keyboard_data.value);
     lock_state = hid_data.keyboard_data.lock;
+    if (changed) {
+        input_revision.fetch_add(1, std::memory_order_release);
+        state.unlock();
+        input_changed.notify_all();
+    }
+}
+
+void CatNetCore::kmReport(std::size_t length) {
+    if (length != sizeof(cat::km::Report)) return;
+    cat::km::Report report;
+    std::memcpy(&report, buffer.data(), sizeof(report));
+    KeyStateManager keys;
+    for (unsigned i = 0; i < 8; ++i)
+        if (report.modifiers & (1u << i)) keys.updateKeyState(cat::km::linuxCode[224+i], true);
+    for (const auto key : report.keys) {
+        const auto code = cat::km::linuxCode[key];
+        if (code) keys.updateKeyState(code, true);
+    }
+    std::unique_lock state(state_mutex);
+    bool changed = keys.keyStateBitset != keyboard_state.keyStateBitset;
+    keyboard_state = keys;
+    for (uint16_t i = 0; i < 5; ++i) {
+        const bool pressed = (report.buttons & (1u << i)) != 0;
+        changed |= mouse_state.isKeyPressed(0x110 + i) != pressed;
+        mouse_state.updateKeyState(0x110 + i, pressed);
+    }
+    mouse_state.updateAxis(report.x, report.y, report.wheel);
+    if (changed) {
+        input_revision.fetch_add(1, std::memory_order_release);
+        state.unlock();
+        input_changed.notify_all();
+    }
+}
+
+void CatNetCore::waitForInputChange(uint64_t revision, int timeoutMs) {
+    std::unique_lock state(state_mutex);
+    input_changed.wait_for(state, std::chrono::milliseconds(timeoutMs),
+        [&] { return inputRevision() != revision || !is_monitor.load(); });
+}
+
+void CatNetCore::wakeInputWaiters() {
+    {
+        std::lock_guard state(state_mutex);
+        input_revision.fetch_add(1, std::memory_order_release);
+    }
+    input_changed.notify_all();
 }
 
 void CatNetCore::startReceive() {
@@ -118,8 +188,8 @@ void CatNetCore::startReceive() {
             if (!ec && len > 0 && monitor_sender.address() == box_endpoint.address()) {
                 hidHandle(len);
             }
-            if (!ec && is_monitor.load()) startReceive();
-            if (ec) is_monitor = false;
+            if ((!ec || ec == asio::error::message_size) && is_monitor.load()) startReceive();
+            else if (ec) is_monitor = false;
         });
 }
 
@@ -164,12 +234,93 @@ CatNetCore::ErrorCode CatNetCore::receiveAck(CmdData data, int milliseconds) {
     return RECEIVE_FAILED;
 }
 
+CatNetCore::ErrorCode CatNetCore::sendKm(CmdData data, int milliseconds) {
+    namespace km = cat::km;
+    using Clock = std::chrono::steady_clock;
+    km::Header header{uuid_, static_cast<uint32_t>(Clock::now().time_since_epoch().count()), sequence_++, 0};
+    km::Mouse mouse{injectedButtons_};
+    auto keys = injectedKeys_;
+    const void* body = nullptr;
+    size_t bytes = 0;
+    switch (data.cmd) {
+    case CMD_CONNECT:
+        header.command = km::connect;
+        break;
+    case CMD_MONITOR:
+        header.command = km::monitor;
+        header.argument = data.options ? 0xaa550000u | data.options : 0;
+        break;
+    case CMD_MOUSE_BUTTON: {
+        if (data.options < 0x110 || data.options > 0x114) return SEND_FAILED;
+        const unsigned index = data.options - 0x110;
+        header.command = km::buttonCommand[index];
+        if (data.value1) mouse.buttons |= 1u << index;
+        else mouse.buttons &= ~(1u << index);
+        body = &mouse;
+        bytes = sizeof(mouse);
+        break;
+    }
+    case CMD_MOUSE_MOVE:
+    case CMD_MOUSE_AUTO_MOVE:
+        header.command = data.cmd == CMD_MOUSE_MOVE ? km::move : km::autoMove;
+        if (data.cmd == CMD_MOUSE_AUTO_MOVE) header.argument = data.options;
+        mouse.x = data.value1;
+        mouse.y = data.value2;
+        body = &mouse;
+        bytes = sizeof(mouse);
+        break;
+    case CMD_KEYBOARD_BUTTON:
+        if (!km::update(keys, data.options, data.value1 != 0)) return SEND_FAILED;
+        header.command = km::keyboard;
+        body = &keys;
+        bytes = sizeof(keys);
+        break;
+    default:
+        return SEND_FAILED;
+    }
+    std::array<unsigned char, sizeof(header) + sizeof(mouse)> packet;
+    std::memcpy(packet.data(), &header, sizeof(header));
+    if (bytes) std::memcpy(packet.data()+sizeof(header), body, bytes);
+    asio::error_code ec;
+    const auto sent = send_socket.send_to(asio::buffer(packet.data(), sizeof(header)+bytes), box_endpoint, 0, ec);
+    if (ec || sent != sizeof(header)+bytes) return SEND_FAILED;
+    // A lost ACK does not mean the device ignored a press. Remember the intended
+    // state for subsequent releases. Motion is relative and never retransmitted.
+    injectedButtons_ = mouse.buttons;
+    injectedKeys_ = keys;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
+    for (;;) {
+        timeval timeout{};
+        if (milliseconds >= 0) {
+            const auto us = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
+            if (us <= 0) return RECEIVE_TIMEOUT;
+            timeout.tv_sec = static_cast<long>(us / 1000000);
+            timeout.tv_usec = static_cast<long>(us % 1000000);
+        }
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(send_socket.native_handle(), &fds);
+        const int ready = select(0, &fds, nullptr, nullptr, milliseconds < 0 ? nullptr : &timeout);
+        if (!ready) return RECEIVE_TIMEOUT;
+        if (ready < 0) return RECEIVE_FAILED;
+        asio::ip::udp::endpoint sender;
+        const auto len = send_socket.receive_from(asio::buffer(packet), sender, 0, ec);
+        if (ec == asio::error::message_size) continue;
+        if (ec) return RECEIVE_FAILED;
+        // CAT firmware echoes either the header or the complete datagram.
+        if (sender == box_endpoint && (len == sizeof(header) || len == sent) &&
+            std::memcmp(packet.data(), &header, sizeof(header)) == 0) return SUCCESS;
+    }
+}
+
 CatNetCore::ErrorCode CatNetCore::sendCmd(CmdData data, int milliseconds) {
+    std::lock_guard lock(command_mutex);
     if (!send_socket.is_open()) {
         return SOCKET_FAILED;
     }
+    if (protocol_ == cat::Protocol::Km20) return sendKm(data, milliseconds);
     unsigned char iv[AES_BLOCK_SIZE];
-    generateRandomIV(iv, AES_BLOCK_SIZE);
+    if (BCryptGenRandom(nullptr, iv, sizeof(iv), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return ENCRYPTION_FAILED;
     unsigned char cmd_buf[sizeof(CmdData)];
     memcpy(cmd_buf, &data, sizeof(CmdData));
 

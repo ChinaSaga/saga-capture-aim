@@ -134,6 +134,15 @@ static void frames() {
                 require(memcmp(frame.bmp+54+y*frame.stride+x*3,expected,3)==0,"complete crop mismatch");
             }
             for(int y=0;y<crop;++y)for(size_t x=crop*3;x<frame.stride;++x)require(frame.bmp[54+y*frame.stride+x]==0,"nonzero BMP padding");
+            if (crop == 161 || crop == 319 || crop == 639 || crop == 640) {
+                const std::vector<BYTE> expected(frame.bmp, frame.bmp + frame.size);
+                for (int repeat = 0; repeat < 4; ++repeat) {
+                    receiver.BufferCB(0, data.data(), static_cast<long>(data.size()));
+                    require(captureAcquire(frame, seq, 0), "repeated layout frame missing");
+                    require(memcmp(frame.bmp, expected.data(), expected.size()) == 0,
+                        "cached slot header, padding or pixels changed");
+                }
+            }
             ++cases;
         }
         // Pin all slots, verify drop-without-overwrite and recovery after release.

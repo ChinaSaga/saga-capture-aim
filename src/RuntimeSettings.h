@@ -1,33 +1,74 @@
 #pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <mutex>
 
-// HTTP publishes a complete value; workers take one small snapshot per cycle.
-// No strings, allocations, or locks are needed while processing detections.
+// HTTP publishes a complete value. Each worker refreshes its copy on change.
 struct RuntimeSettings {
-    float conf = .55f, nms = .25f, crossConf = .20f;
+    float conf = .55f, nms = .25f;
     int crossClass = 5;
-    int moveDelay = 5;
+    int moveDelay = 6; // Trajectory segments, stored under the legacy key.
     float moveFactor = .618f; // Group 1 value, also used by the manual move test.
     int lockFreq = 100, delayFreq = 200;
     int crossBind[4]{}, triggerKey[4]{};
     int shotInterval = 80, adsTime = 350;
     float triggerRange = .66f;
-    bool threadMove = false, aimContinuous = true, autoShot = false;
+    bool aimContinuous = true, autoShot = false;
     bool crossTrigger = false, centerTrigger = false;
     bool type[10]{}, team1[10]{}, team2[10]{};
 };
 
 class RuntimeSettingsStore {
 public:
+    // Per-worker cache. A writer publishes a complete value under the mutex.
+    class Reader {
+    public:
+        explicit Reader(const RuntimeSettingsStore& store) : store_(store) {}
+        const RuntimeSettings& get() {
+            if (revision_ != store_.revision_.load(std::memory_order_acquire)) {
+                std::lock_guard lock(store_.mutex_);
+                value_ = store_.value_;
+                revision_ = store_.revision_.load(std::memory_order_relaxed);
+            }
+            return value_;
+        }
+    private:
+        const RuntimeSettingsStore& store_;
+        RuntimeSettings value_;
+        std::uint64_t revision_ = 0;
+    };
+
     RuntimeSettings snapshot() const {
         std::lock_guard lock(mutex_);
         return value_;
     }
     void replace(const RuntimeSettings& value) {
-        std::lock_guard lock(mutex_);
-        value_ = value;
+        bool shotEnabled;
+        {
+            std::lock_guard lock(mutex_);
+            shotEnabled = !value_.autoShot && value.autoShot;
+            value_ = value;
+            revision_.fetch_add(1, std::memory_order_release);
+        }
+        if (shotEnabled) enabled_.notify_all();
+    }
+    bool waitUntilAutoShotEnabled() {
+        std::unique_lock lock(mutex_);
+        enabled_.wait(lock, [&] { return stopped_ || value_.autoShot; });
+        return !stopped_;
+    }
+    void stopWaiters() {
+        {
+            std::lock_guard lock(mutex_);
+            stopped_ = true;
+        }
+        enabled_.notify_all();
     }
 private:
     mutable std::mutex mutex_;
+    std::condition_variable enabled_;
+    std::atomic<std::uint64_t> revision_{1};
     RuntimeSettings value_;
+    bool stopped_ = false;
 };

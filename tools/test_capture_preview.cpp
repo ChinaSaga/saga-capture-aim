@@ -20,10 +20,24 @@ std::string ansiToUtf8(const std::string&) { std::abort(); }
 std::string utf8ToAnsi(const std::string&) { std::abort(); }
 bool sagaEnumDevices(std::string&) { std::abort(); }
 bool sagaEnumFormats(const char*, std::string&) { std::abort(); }
-void makcuMove(float, float) { std::abort(); }
-bool trajReady() { std::abort(); }
+static bool trajectoryLoaded = false;
+static int manualSteps = 0;
+static float expectedManualDistance = 12.f;
+static float expectedManualFactor = .2f;
+static void recordManualMove(int steps, float x, float y) {
+    if (manualSteps || x != expectedManualDistance || y != 0.0f) std::abort();
+    manualSteps = steps;
+}
+void makcuMove(float x, float y) { recordManualMove(1, x, y); }
+bool trajReady() { return trajectoryLoaded; }
 bool trajReloadIfChanged() { std::abort(); }
-void trajMove10(float, float) { std::abort(); }
+POINT moveWithSteps(float x, float y, int steps, float curveX, float curveY, float scale, std::uint64_t generation) {
+    if (generation) std::abort();
+    if (std::abs(curveX - coefficient_move::effectiveDistance(100.0)) > .00001f || curveY != 0.f ||
+        std::abs(scale - expectedManualFactor) > .00001f) std::abort();
+    recordManualMove(steps,x,y);
+    return {LONG(x), LONG(y)};
+}
 static std::atomic<int> restoredCaptures{0};
 bool startCapture(const char* device, int width, int height, const char* codec, int fps) {
     if (std::string(device)!="fixture-device" || width!=1920 || height!=1080 ||
@@ -91,6 +105,29 @@ int main() {
         HWND window = CreateWindowA(wc.lpszClassName, "", WS_POPUP,
             0, 0, 1080, 792, nullptr, nullptr, wc.hInstance, nullptr);
         require(window != nullptr, "test window creation failed");
+        HWND moveTest = CreateWindowA("BUTTON", "", WS_CHILD, 0, 0, 120, 32, window,
+            (HMENU)102, wc.hInstance, nullptr);
+        require(moveTest != nullptr, "Create manual move button");
+        auto settings = g.settings.snapshot();
+        settings.moveFactor = .2f;
+        for (bool loaded : {false, true}) {
+            trajectoryLoaded = loaded;
+            for (float factor : {.05f, .2f, .618f, 2.f}) for (int steps : {6, 4, 2}) {
+                settings.moveFactor = expectedManualFactor = factor;
+                expectedManualDistance = static_cast<float>(coefficient_move::calculate({100., 0.}, factor).x);
+                settings.moveDelay = steps;
+                g.settings.replace(settings);
+                updateMoveTestAvailability(window);
+                require(bool(IsWindowEnabled(moveTest)),
+                    "Manual test availability must follow the current preset and model");
+                if (!IsWindowEnabled(moveTest)) continue;
+                manualSteps = 0;
+                wndProc(window, WM_COMMAND, MAKEWPARAM(102, BN_CLICKED), (LPARAM)moveTest);
+                while (g_moveTestBusy.load()) Sleep(1);
+                require(manualSteps == steps, "Manual test dispatched the wrong preset");
+            }
+        }
+        DestroyWindow(moveTest);
         HDC target = CreateCompatibleDC(nullptr);
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -133,6 +170,49 @@ int main() {
         boardPaint(target);
         checkPreview(reference);
 
+        // Compare encoded preview to the legacy decoder, including every
+        // letterbox byte. Different prefill values expose any stale border.
+        const auto checkEncoded = [&](const std::vector<unsigned char>& bytes, cv::Rect crop = {}) {
+            auto decoded = cv::imdecode(bytes, cv::IMREAD_COLOR);
+            require(!decoded.empty(), "invalid reference fixture");
+            if (crop.area()) decoded = decoded(crop);
+            const double scale = double(kBoard) / (std::max)(decoded.cols, decoded.rows);
+            const cv::Size size((std::max)(1, int(std::round(decoded.cols * scale))),
+                (std::max)(1, int(std::round(decoded.rows * scale))));
+            cv::Mat scaled, bgra(kBoard, kBoard, CV_8UC4, cv::Scalar::all(0));
+            cv::resize(decoded, scaled, size, 0, 0, scale < 1 ? cv::INTER_AREA : cv::INTER_LINEAR);
+            auto dst = bgra(cv::Rect((kBoard-size.width)/2, (kBoard-size.height)/2, size.width, size.height));
+            cv::cvtColor(scaled, dst, cv::COLOR_BGR2BGRA);
+            std::memset(g_bits, 0xed, kBoard * kBoard * 4);
+            boardDrawImage(bytes);
+            require(g_hasFrame && std::memcmp(g_bits, bgra.data, kBoard * kBoard * 4) == 0,
+                "encoded preview differs from decoder reference or retains old pixels");
+        };
+        cv::Mat odd(63, 319, CV_8UC3);
+        cv::RNG(19).fill(odd, cv::RNG::UNIFORM, 0, 256);
+        std::vector<unsigned char> bottomUp, png;
+        cv::imencode(".bmp", odd, bottomUp);
+        cv::imencode(".png", odd, png);
+        auto topDown = bottomUp;
+        const int negativeHeight = -odd.rows;
+        std::memcpy(topDown.data() + 22, &negativeHeight, 4);
+        encoded_image::BgrView bgr;
+        require(encoded_image::topDownBgr(topDown.data(), topDown.size(), bgr) &&
+            bgr.stride > static_cast<size_t>(odd.cols * 3), "top-down padded fixture required");
+        for (int y = 0; y < odd.rows; ++y)
+            std::memcpy(topDown.data() + bgr.offset + y * bgr.stride, odd.ptr(y), odd.cols * 3);
+        checkEncoded(bottomUp);
+        checkEncoded(png);
+        checkEncoded(topDown);
+        auto previousWidth = g.imgWidth.load(), previousSize = g.imgSize.load();
+        const bool previousAdaptive = g.adaptiveCapture;
+        g.adaptiveCapture = true; g.imgWidth = 31; g.imgSize = 31;
+        checkEncoded(topDown, cv::Rect((odd.cols-31)/2, (odd.rows-31)/2, 31, 31));
+        g.imgWidth = previousWidth; g.imgSize = previousSize; g.adaptiveCapture = previousAdaptive;
+        topDown.pop_back();
+        boardDrawImage(topDown);
+        require(!g_hasFrame, "truncated padded BMP published a partial image");
+
         std::vector<unsigned char> input(54 + 320 * 320 * 3);
         for (int y = 0; y < 320; ++y)
             for (int x = 0; x < 320; ++x) {
@@ -146,6 +226,8 @@ int main() {
         const auto* rendered = static_cast<unsigned char*>(g_bits);
         std::vector<unsigned char> expected(rendered, rendered + kBoard * kBoard * 4);
         boardPaint(target);
+        require(g_presentPixels == rendered && g_bits != rendered,
+            "presentation must retain the completed DIB and give the producer a separate surface");
         checkPreview(expected); // Also catches a flipped DIB or wrong channel order.
 
         require(wndProc(window, WM_ERASEBKGND, reinterpret_cast<WPARAM>(target), 0) == 1, "background erase failed");
@@ -176,6 +258,7 @@ int main() {
         checkPreview(expected); // Failed/missing next frame retains the completed one.
         std::fill(input.begin() + 54, input.end(), 37);
         canvasDrawCapture(frame);
+        rendered = static_cast<unsigned char*>(g_bits);
         expected.assign(rendered, rendered + kBoard * kBoard * 4);
         boardPaint(target);
         checkPreview(expected);
